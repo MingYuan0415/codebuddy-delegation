@@ -1,0 +1,183 @@
+"""Numeric observations only. Partial streams never authorize a proposal."""
+
+import json
+from collections import Counter
+from math import isfinite
+from os.path import normpath
+from statistics import median
+
+import coordination
+from common import folder_for, history, project_lock
+from tokens import checked_usage, stages
+
+LIMITS = dict(pre_edit_turns=8, max_no_tool_streak=4, read_errors=3, pre_edit_read_bytes=65536)
+
+
+def events(folder):
+    try:
+        with (folder / "events.jsonl").open("rb") as stream:
+            for line in stream:
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                yield from record if isinstance(record, list) else [record]
+    except FileNotFoundError:
+        record = json.loads((folder / "events.json").read_bytes())
+        yield from record if isinstance(record, list) else [record]
+
+
+def amount(value):
+    return type(value) in (float, int) and isfinite(value) and value >= 0
+
+
+def blocks(event):
+    if event["type"] == "function_call":
+        yield dict(type="tool_use", name=event["name"], input=event.get("arguments"),
+                   id=event.get("call_id"))
+    elif event["type"] == "function_call_output":
+        yield dict(type="tool_result", tool_use_id=event.get("call_id"),
+                   content=event.get("output"), is_error=event.get("is_error"))
+    elif event["type"] in ("assistant", "user"):
+        for block in event["message"].get("content", []):
+            if isinstance(block, dict):
+                yield block
+
+
+def observe(records, references=()):
+    calls, before = Counter(), Counter()
+    rows, totals, pending_reads = {}, {}, {}
+    tool_messages = set()
+    first_edit = edit_message = None
+    read_errors = read_bytes = reference_reads = 0
+    for event in records:
+        turn = (event.get("_meta") or {}).get("codebuddy.ai/turnUsage") or {}
+        request = (event.get("session_id"), turn.get("requestId"))
+        if turn.get("kind") == "snapshot":
+            totals[request] = turn.get("total") or {}
+        for stage in stages(event):
+            if stage.get("source", "model") != "model":
+                continue
+            key = stage.get("messageId") or stage.get("id")
+            if key:
+                rows.setdefault((request, key), {}).update(stage)
+        message = event.get("message") or {}
+        mid = event.get("_messageId") or message.get("id") or event.get("message_id")
+        for block in blocks(event):
+            if block.get("type") == "tool_result":
+                prior = pending_reads.pop(block.get("tool_use_id"), None)
+                if prior is not None:
+                    read_errors += bool(block.get("is_error"))
+                    content = block.get("content")
+                    if isinstance(content, list):
+                        content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
+                    if prior and isinstance(content, str):
+                        read_bytes += len(content.encode())
+                continue
+            if block.get("type") != "tool_use" or event["type"] == "user":
+                continue
+            name = block["name"]
+            tool_messages.add(mid)
+            calls[name] += 1
+            if first_edit is None:
+                if name in ("Edit", "Write"):
+                    first_edit, edit_message = sum(calls.values()), mid
+                else:
+                    before[name] += 1
+            if name == "Read":
+                if block.get("id") is not None:
+                    pending_reads[block["id"]] = first_edit is None
+                args = block.get("input") or {}
+                if isinstance(args, str):
+                    args = json.loads(args)
+                path = normpath(args.get("file_path") or "").removeprefix("/work/")
+                reference_reads += path in references
+
+    complete = bool(totals) and all(req in totals for req, _ in rows) and all(
+        t.get("creditStatus") == "known" and amount(t.get("credits")) for t in totals.values()
+    )
+    credits = round(sum(t["credits"] for t in totals.values()), 6) if complete else None
+    result = dict(calls=dict(calls), first_edit=first_edit, reference_reads=reference_reads,
+                  read_errors=read_errors, pre_edit_read_bytes=read_bytes, credits=credits,
+                  pre_edit_read=before["Read"], pre_edit_grep=before["Grep"],
+                  pre_edit_glob=before["Glob"], pre_edit_credits=None)
+    ordered = list(rows.values())
+    ids = [s.get("messageId") for s in ordered]
+    if ordered and (first_edit is None or (edit_message and edit_message in ids)):
+        index = len(ordered) if first_edit is None else ids.index(edit_message)
+        result["pre_edit_turns"] = index
+        if first_edit is not None:
+            result["first_edit_turn"] = index + 1
+        if None not in tool_messages and all(ids[:index]):
+            longest = streak = 0
+            for key in ids[:index]:
+                streak = 0 if key in tool_messages else streak + 1
+                longest = max(longest, streak)
+            result["max_no_tool_streak"] = longest
+        prior = ordered[:index]
+        if all(amount(s.get("credits")) for s in prior):
+            result["pre_edit_credits"] = round(sum(s["credits"] for s in prior), 6)
+        counts = [checked_usage(s.get("usage")) for s in prior]
+        if all(counts):
+            usage = Counter(input_tokens=0, output_tokens=0, cache_read_input_tokens=0)
+            for count in counts:
+                usage.update(count)
+            result["pre_edit_usage"] = dict(usage)
+    if first_edit is None and complete:
+        result["pre_edit_credits"] = credits
+    result["signals"] = {k: result[k] for k, limit in LIMITS.items() if result.get(k, 0) >= limit}
+    return result
+
+
+def read(folder, references=()):
+    try:
+        return observe(events(folder), references)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        return {}
+
+
+def pending(root):
+    with project_lock(root):
+        active = coordination.active(root)
+    records = history()
+    parents = {r.get("parent") for r in records.values()}
+    pending = []
+    for run in active:
+        if run["id"] not in records:
+            data = read(folder_for(run["id"]), run.get("references", ()))
+            pending.append(dict(id=run["id"], task=run["task"], action="running", **data))
+    for run in records.values():
+        if run["project"] != str(root) or run["id"] in parents:
+            continue
+        if run["review"] == "rework":
+            action = "retry"
+        elif run["review"] == "pending":
+            action = "review"
+        elif run["review"] == "passed" and run["verification"] in ("pending", "failed"):
+            action = "apply" if run.get("schema") == 2 and not run.get("applied") else "verify"
+        else:
+            continue
+        pending.append(dict(id=run["id"], task=run["task"], action=action,
+                            issues=run["issues"], signals=run.get("progress", {}).get("signals", {}),
+                            expired=not folder_for(run["id"]).is_dir()))
+    return dict(project=str(root), pending=pending)
+
+
+def summarize(items):
+    rows = [i["progress"] for i in items if i.get("progress")]
+    turns = [r["first_edit_turn"] for r in rows if r.get("first_edit_turn")]
+    known = [r for r in rows if r.get("credits") is not None]
+    measured = [r for r in rows if r.get("pre_edit_credits") is not None]
+    return dict(
+        samples=len(rows), first_edit_samples=len(turns),
+        first_edit_turn_median=median(turns) if turns else None,
+        signals=Counter(key for r in rows for key in r["signals"]),
+        no_edit=sum(r["first_edit"] is None for r in rows),
+        credits=round(sum(r["credits"] for r in known), 6) if known else None,
+        credit_samples=len(known), pre_edit_samples=len(measured),
+        pre_edit_credits=round(sum(r["pre_edit_credits"] for r in measured), 6) if measured else None,
+        no_edit_credits=round(sum(r["credits"] for r in known if r["first_edit"] is None), 6)
+        if known else None,
+        **{key: sum(r[key] for r in rows) for key in
+           ("reference_reads", "read_errors", "pre_edit_read_bytes")},
+    )

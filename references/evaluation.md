@@ -1,0 +1,69 @@
+# Measurement and routing
+
+## Usage reports
+
+```sh
+D="$HOME/.agents/skills/codebuddy-delegation/scripts/delegate.py"
+python3 "$D" stats --project . --tasks --codex --compact
+python3 "$D" stats --project . --days 30 --tasks --codex --group-by model,kind --format markdown
+python3 "$D" stats --project . --days 30 --codex --format html > "$HOME/.local/state/codebuddy-delegation/report.html"
+```
+
+Run in the target checkout. Omit `--project` for all projects, add `--thread ID` to select the dispatching Codex conversation, or use `--kind tool` for one category. `--days` is a rolling window. The default JSON output includes task details with `--tasks`. `--compact` omits individual records. Markdown and self-contained HTML go to stdout and default to grouping by model and kind. Keep reports private. `--group-by` accepts comma-separated `model`, `kind`, `project`, `week`, `strategy` and `prompt`. Use `--strategy focused` for a single strategy.
+
+The append-only ledger at `~/.local/state/codebuddy-delegation/usage.jsonl` links attempts by parent ID. Reusing a task label starts a new chain. `--model kimi-k3.2-flash` selects requests for that model. Only matching observations contribute to its verified usage. Attempts include mismatches. A filtered fragment cannot establish a final pass. Use the full chain for scheduled retries that change model. Model groups attribute execution usage to the observed provider and count a cross-model chain once under `mixed`.
+
+- `duration_ms` sums execution times. `active_ms` measures their union and `peak_parallel` counts the maximum overlapping executions. Weeks start on Monday in Beijing. Task medians use complete chains grouped by the first dispatch week. Execution totals use each attempt's own week.
+- `changed_files` keeps the cumulative convention. `file_changes` counts incremental edits and `unique_files` counts distinct project paths. Missing file lists or request counts give unknown values.
+- Uncached input equals input minus cache reads. Reasoning tokens are part of output. `reasoning_share` and `other_output_tokens` cover only runs with valid reasoning details. Some CLI versions omit them. `usage_quality` reports matched, final-only, mismatched or missing counters. Historical logs can enrich old records until the cache expires. `budget_exceeded` counts attempts emitting at least one 100% alert.
+- Local Codex usage comes from session metadata. The collector associates each dispatch interval and timestamped apply or review event with its turn. When a worker spans an interruption, only the two observed endpoint turns are linked. The collector subtracts the preceding cumulative counters and deduplicates by thread and turn ID. Shared turns include other work done in that turn. Older runs can lack timestamps for later actions. Work outside linked turns is unmeasured. `--thread` also filters linked Codex activity by its own thread.
+- `usage` and `completed_usage` count complete Codex turns. `partial_usage` counts observed deltas up to an explicit abort. `coverage` is the fraction of runs with at least one matched activity. `complete` is false for partial or unmatched events. An active turn, ambiguous boundary, malformed log or counter reset can leave usage unknown. The ledger stores identifiers and counts only for Codex. Keep provider totals separate. Savings require a [matched local baseline](#controlled-evaluation).
+
+## Exploration costs
+
+Use `stats --project . --tasks --group-by strategy,prompt` for JSON measurements. Earlier attempts are grouped as standard with a legacy prompt. Cached events can supply partial evidence until they expire. Read the sample counts alongside totals. Each observed tool contributes to `first_edit`, while `first_edit_turn` identifies the model call issuing the first edit. The preceding calls contribute to `pre_edit_usage` and `pre_edit_credits`. A run without edits contributes its known credits once. Partial reads and incomplete streams can understate exploration.
+
+`credits_per_accepted_chain` divides the cost of fully priced decided chains, including failures, by their accepted count. `brief_exceeds_retained` compares all user briefs in each accepted chain against retained added bytes at verification. The comparison includes retry briefs and excludes reference excerpts. Retained bytes follow the existing exact-line comparison, including whitespace and line endings. Use `brief_comparison_samples` to check coverage.
+
+## Delivery quality
+
+Use a repeatable `--reason` for each confirmed cause. Supported values are `correctness`, `test`, `performance`, `simplification`, `style`, `integration`, `requirements`, `other` and `unknown`.
+
+```sh
+python3 "$D" review ID --review rework --verification skipped --reason test
+python3 "$D" review ID --review passed --verification passed --codex-fix --reason integration --reason style
+python3 "$D" review OLD_ID --reason performance
+```
+
+A reason-only annotation supplies missing categories for the specified attempt, including older parents. It preserves review state. The report counts events per reason and distinct affected tasks. Reason coverage is the fraction of categorized correction events.
+
+- `first_pass` requires one verified attempt with no recorded local fix. Strict and final pass rates use `decided` chains with a failed review or a passing or failing verification. `functional_rate` counts verified deliveries without an identified first-attempt functional or test defect. A failed or flagged first execution counts as a miss. Missing reasons leave the result unknown. `functional_samples` gives its denominator. A returned draft and a Codex repair can occur on the same task.
+- Optional [proposal checks](isolation.md#proposal-checks) have separate first and final-retry rates. Timeouts count as failed checks. Skipped and unavailable checks are visible in status counts.
+- The first successful verification of an applied attempt samples the worktree against both the first and the latest candidate. File retention requires identical bytes, mode and existence. For each path the comparison identifies added and deleted line positions relative to the proposal's base. It counts aligned additions still present and deletions of the same base positions still in effect. Repeated lines match by occurrence. Local line counts compare the proposal with the verified version. Later commits do not change these measurements. Missing snapshots and zero denominators give unknown results. Retention describes textual reuse. Review and tests assess correctness.
+
+## Controlled evaluation
+
+```sh
+D="$HOME/.agents/skills/codebuddy-delegation/scripts/delegate.py"
+python3 "$D" bench run --dry-run
+python3 "$D" bench run
+python3 "$D" bench report --recheck
+```
+
+A dry run uses only local Python, Git, the C compiler and Bubblewrap. A live run consumes **18 Codex task executions** and **9 CodeBuddy assignments** before corrections, plus an online CodeBuddy preflight. It requires configured CLI access for both products. Use `--codex-model` if no default model can be resolved. Default Codex effort is high and timeout is 900 seconds per trial. A series pins the CodeBuddy model selected at startup, including all corrections and resumed slots. To reproduce an earlier choice, pass `--model kimi-k3.2-flash` or `--model deepseek-v4.1-flash` to `bench run`. The dry run previews the choice. The defaults permit two corrections. Use `bench report --id ID` to inspect one run or `bench run --id ID` to continue its missing slots with the same frozen exercises. An unfinished slot requires inspection first. `bench report --recheck` repeats the local checks on archived deliveries and original CodeBuddy proposals without further model calls. The HTML report beside the JSON file separates changes made after application from a failed initial proposal. A report is local and incurs no model usage.
+
+Each independent synthetic exercise has a public check and private acceptance assertions. Each pair starts from identical bytes with the same Codex settings and the same tools. A implements locally. B passes the same specification to the isolated worker, reviews the compact proposal, explicitly approves application and checks the result. The host controller passes only the selected fixture, fixed scope and bounded notes. The controller marks Codex edits after application. Judges use a fresh, networkless sandbox. The order alternates across pairs.
+
+| Group | Exercises |
+|---|---|
+| S | UTF-8 log clipping, C countdown formatting, exclusive file creation |
+| M | Build diagnostic summary, C weather alert selection, image inventory |
+| L | Shared log parsing, shared C duration formatting, shared configuration validation and tests |
+
+Reports live in `~/.local/state/codebuddy-delegation/bench/<id>/report.json`. Per-slot records preserve timing, touched paths, model usage, review statistics and check results. The command count tracks completed Codex CLI command events. Review bytes measure the compact response sent to the reviewer, including revisions. Neither is a token estimate. Bench-only state is separate from ordinary project records. The controller retains no Codex conversation. Local synthetic artifacts and the private benchmark folders remain available for audit.
+
+Evaluate each pair using whole-turn Codex usage from the CLI JSON event stream. Output savings are 100 × (A output − B output) / A output. The change in uncached input is 100 × (B uncached − A uncached) / A uncached. Compare unrounded per-pair percentages. A group is a candidate when all three pairs have comparable evidence, independent passing checks and no out-of-scope changes, and median output savings exceed zero. `input_warning` flags median extra uncached input above 15%. `total_warning` flags a positive median with no reduction in the group total. Consider these tradeoffs before choosing an executor. The strict reference requires at least 20% median output savings and at most 15% median extra uncached input. Historical reports retain the policy of their experiment.
+
+Zero denominators and missing measurements cannot support a win. Include known pre-dispatch interruptions in costs and show completed-turn-only data separately. A failed delivery disqualifies that group. Where a prior matched run exists, the report separately compares completed turns across runs for each arm. It requires matching models, Codex CLI, effort, order and fixtures, checks the experiment fingerprints and uses the most recent earlier complete, valid comparison. Variation in the control arm is relevant when interpreting changes between runs.
+
+Task advice uses the latest comparable report for the selected model. Until a DeepSeek comparison is complete, the task categories from a matching Kimi report provide provisional workload guidance. The `evidence_model` field identifies the measured model. Only the selected model's own runs establish its performance. A completed DeepSeek comparison takes precedence even if it recommends local execution. Prefer local handling for insufficient or unsuccessful groups. Three samples per group do not establish a general performance guarantee. Registration, user preference and the sensitivity of the work always apply.

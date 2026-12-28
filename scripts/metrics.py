@@ -1,0 +1,772 @@
+"""Aggregate CLI attempts and completed Codex turns without copying transcripts."""
+
+import json
+import os
+import re
+import time
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta
+from itertools import pairwise
+from pathlib import Path
+from statistics import median
+from typing import NamedTuple
+
+import progress
+import retention
+from common import (
+    MODELS,
+    STATE,
+    TOKENS,
+    ancestry,
+    folder_for,
+    history,
+    project,
+    read_json,
+    write_json,
+)
+from model_schedule import BEIJING
+from tokens import checked_usage, measure, number
+
+REASONS = (
+    "correctness",
+    "test",
+    "performance",
+    "simplification",
+    "style",
+    "integration",
+    "requirements",
+    "other",
+    "unknown",
+)
+
+
+def codex_usage(data):
+    result = checked_usage(data, "cached_input_tokens")
+    if result is not None:
+        result["uncached_input"] = result["input_tokens"] - result["cached_input_tokens"]
+    return result
+
+
+def metadata(item):
+    if "paths" in item and "usage_quality" in item:
+        if "progress" not in item:
+            # Old runs can supply numeric observations until their snapshots expire.
+            return dict(item, progress=progress.read(folder_for(item["id"])))
+        return item
+    folder = folder_for(item["id"])
+    cached = STATE / "legacy" / (item["id"] + ".json")
+    result = dict(item)
+    if cached.is_file():
+        result.update(read_json(cached))
+    try:
+        if "paths" not in result:
+            changes = read_json(folder / "changes.json")["changes"]
+            result["paths"] = [
+                name for k in ("added", "modified", "deleted") for name in changes.get(k, [])
+            ]
+        if "usage_quality" not in result:
+            events = read_json(folder / "events.json")
+            if isinstance(events, dict):
+                events = [events]
+            for key, value in measure(events, item.get("usage")).items():
+                result.setdefault(key, value)
+    except (ValueError, OSError, KeyError, TypeError, AttributeError):
+        pass
+    if "progress" not in result:
+        result["progress"] = progress.read(folder)
+    return result
+
+
+def index_legacy(items):
+    """Retain only numeric evidence and paths before an older payload expires."""
+    for item in items:
+        if "usage_quality" in item:
+            continue
+        cache = STATE / "legacy" / (item["id"] + ".json")
+        extra = metadata(item)
+        keys = ("paths", "model_requests", "reasoning_tokens", "usage_quality", "request_usage")
+        values = {k: extra[k] for k in keys if k in extra}
+        if values and (not cache.is_file() or read_json(cache) != values):
+            write_json(cache, values)
+
+
+def token_summary(items):
+    evidence = [
+        i for i in items if number(i.get("reasoning_tokens")) and checked_usage(i.get("usage"))
+    ]
+    budgeted = [i for i in items if i.get("budget")]
+    total = sum(i["usage"]["output_tokens"] for i in evidence)
+    thought = sum(i["reasoning_tokens"] for i in evidence)
+    return dict(
+        reasoning_tokens=thought if evidence else None,
+        other_output_tokens=total - thought if evidence else None,
+        reasoning_share=ratio(thought, total),
+        reasoning_samples=len(evidence),
+        usage_quality=Counter(i.get("usage_quality", "unknown") for i in items),
+        budget_samples=len(budgeted),
+        budget_exceeded=sum(
+            any(a["percent"] == 100 for a in i["budget"]["alerts"]) for i in budgeted
+        )
+        if budgeted
+        else None,
+    )
+
+
+class Turn(NamedTuple):
+    key: str
+    start: float
+    end: float
+    usage: dict
+    aborted: bool
+
+
+def turns(path):
+    # This is a best-effort reader of the installed CLI's local event format.
+    # Only consume event metadata. Never persist lines or return message text.
+    active = None
+    last = None
+    gap = False
+    with path.open(encoding="utf8") as f:
+        for raw in f:
+            if '"event_msg"' not in raw:
+                continue
+            event = json.loads(raw)
+            if event.get("type") != "event_msg":
+                continue
+            p = event["payload"]
+            kind = p.get("type")
+            if kind not in ("task_started", "task_complete", "token_count", "turn_aborted"):
+                continue
+            stamp = datetime.fromisoformat(event["timestamp"].replace("Z", "+00:00")).timestamp()
+            if kind == "task_started":
+                active = dict(
+                    id=p.get("turn_id"),
+                    start=stamp,
+                    before=last,
+                    invalid=gap or active is not None,
+                    count=0,
+                )
+            elif kind == "token_count":
+                info = p.get("info") or {}
+                if not info:
+                    continue
+                now = codex_usage(info.get("total_token_usage"))
+                if active:
+                    if now is None or (last and any(now[k] < last[k] for k in now)):
+                        active["invalid"] = True
+                    if now and last is None:
+                        # First turn must start at zero, not midway through a compacted log.
+                        if now != codex_usage(info.get("last_token_usage")):
+                            active["invalid"] = True
+                    active["count"] += 1
+                last = now
+                gap = now is None
+            elif active:
+                if (
+                    not active["invalid"]
+                    and active["count"]
+                    and active["id"]
+                    and p.get("turn_id") == active["id"]
+                    and last
+                ):
+                    delta = {k: v - (active["before"] or {}).get(k, 0) for k, v in last.items()}
+                    if codex_usage(delta) == delta:
+                        yield Turn(
+                            active["id"], active["start"], stamp, delta, kind == "turn_aborted"
+                        )
+                gap = not active["count"] or last is None
+                active = None
+
+
+def thread_turns(thread):
+    if not isinstance(thread, str) or not re.fullmatch(r"[0-9a-fA-F-]{32,36}", thread):
+        return []
+    home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
+    files = [
+        p
+        for d in ("sessions", "archived_sessions")
+        for p in (home / d).rglob(f"*-{thread}.jsonl")
+        if p.is_file() and not p.is_symlink()
+    ]
+    records = []
+    if len(files) == 1:
+        try:
+            records.extend(turns(files[0]))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            # A live log can end in an unfinished event. Retain closed turns.
+            pass
+    return records
+
+
+def matching_turns(records, start, end, explicit):
+    start_turns = [r for r in records if r.start <= start <= r.end and explicit in (None, r.key)]
+    if len(start_turns) != 1:
+        return [], False
+    first = start_turns[0]
+    if end <= first.end:
+        return [first], True
+    # A worker may survive an interruption. Associate only the observed
+    # endpoints, never every intervening user turn in the same conversation.
+    end_turns = [r for r in records if r.start <= end <= r.end]
+    if first.aborted and len(end_turns) == 1:
+        return [first, end_turns[0]], True
+    return ([first] if first.aborted else []), False
+
+
+def codex_totals(items, selected_thread=None):
+    # Match explicit activity only. An unrelated turn between a run and its
+    # approval must not be charged to the assignment.
+    by_thread = defaultdict(list)
+    for item in items:
+        start = item["time"]
+        end = start + item["duration_ms"] / 1000
+        by_thread[item.get("codex_thread")].append((item, "run", start, end))
+        for event in item.get("events", []):
+            if selected_thread and event.get("event_thread") != selected_thread:
+                continue
+            if event.get("event") in ("apply", "review"):
+                stamp = event["event_time"]
+                by_thread[event.get("event_thread")].append((item, event["event"], stamp, stamp))
+    matched = {}
+    unknown = set()
+    partial = set()
+    completed = set()
+    missing_events = 0
+    for thread, activities in by_thread.items():
+        records = thread_turns(thread)
+        for item, action, start, end in activities:
+            run_id = item["id"]
+            explicit = item.get("turn_id") if action == "run" else None
+            found, covered = matching_turns(records, start, end, explicit)
+            if not covered:
+                unknown.add(run_id)
+                missing_events += 1
+            for key, _, _, usage, aborted in found:
+                entry = matched.setdefault(
+                    (thread, key),
+                    dict(
+                        thread=thread, turn=key, usage=usage, partial=aborted, runs=[], actions=[]
+                    ),
+                )
+                if run_id not in entry["runs"]:
+                    entry["runs"].append(run_id)
+                if action not in entry["actions"]:
+                    entry["actions"].append(action)
+                (partial if aborted else completed).add(run_id)
+    totals = Counter()
+    observed = Counter()
+    for entry in matched.values():
+        entry["shared"] = len(entry["runs"]) > 1
+        (observed if entry["partial"] else totals).update(entry["usage"])
+    partial_count = sum(e["partial"] for e in matched.values())
+    return dict(
+        complete=not unknown and not partial,
+        matched_turns=len(matched) - partial_count,
+        partial_turns=partial_count,
+        completed_runs=sorted(completed),
+        partial_runs=sorted(partial),
+        unknown_runs=sorted(unknown),
+        missing_events=missing_events,
+        coverage=ratio(len(completed | partial), len(items)),
+        usage=dict(totals) or None,
+        completed_usage=dict(totals) or None,
+        partial_usage=dict(observed) or None,
+        turns=list(matched.values()),
+        quota=None,
+        unit="whole completed turn, counted once",
+    )
+
+
+def ratio(numerator, denominator):
+    return numerator / denominator if denominator else None
+
+
+def interval_summary(items):
+    events = []
+    for item in items:
+        if item["duration_ms"]:
+            start = round(item["time"] * 1000)
+            events.extend(((start, 1), (start + item["duration_ms"], -1)))
+    active = peak = total = previous = 0
+    for stamp, delta in sorted(events):
+        if active:
+            total += stamp - previous
+        active += delta
+        peak = max(peak, active)
+        previous = stamp
+    return dict(active_ms=total, peak_parallel=peak)
+
+
+def observed_model(item):
+    models = item.get("models") or []
+    return models[0] if len(models) == 1 else "unverified"
+
+
+def chain_model(steps):
+    models = {observed_model(s) for s in steps}
+    return next(iter(models)) if len(models) == 1 else "mixed"
+
+
+def kind_samples(root, kind):
+    records = history()
+    sample = [
+        i for i in records.values() if i.get("project") == str(root) and i.get("kind") == kind
+    ]
+    delivered = [d for d in tasks(sample, records)["details"] if d["final_pass"]]
+    return {model: sum(d["model"] == model for d in delivered) for model in MODELS}
+
+
+def week(stamp):
+    day = datetime.fromtimestamp(stamp, BEIJING).date()
+    return (day - timedelta(days=day.weekday())).isoformat()
+
+
+def totals(items):
+    counts = Counter()
+    for item in items:
+        if checked_usage(item.get("usage")):
+            counts.update({k: item["usage"][k] for k in TOKENS if number(item["usage"].get(k))})
+    return dict(counts)
+
+
+def check_rates(details):
+    enabled = [d for d in details if any(d["checks"])]
+    first = [d["checks"][0] for d in enabled]
+    retry = [d["checks"][-1] for d in enabled if d["attempts"] > 1]
+
+    def result(statuses):
+        samples = [s for s in statuses if s in ("passed", "failed", "timeout")]
+        return dict(
+            samples=len(samples),
+            passed=samples.count("passed"),
+            rate=ratio(samples.count("passed"), len(samples)),
+        )
+
+    return dict(
+        enabled=len(enabled),
+        rate=ratio(len(enabled), len(details)),
+        first=result(first),
+        retry=result(retry),
+        statuses=Counter(s for d in enabled for s in d["checks"] if s),
+    )
+
+
+def corrections(item):
+    """A reason-only annotation fills historical gaps without changing review state."""
+    events = item.get("events", [])
+    annotation = next(
+        (e["reasons"] for e in reversed(events) if e.get("event") == "annotate"), None
+    )
+    result = []
+    for event in events or [item]:
+        if event.get("event") in ("annotate", "apply"):
+            continue
+        if (
+            event.get("review") in ("rework", "failed")
+            or event.get("codex_fix")
+            or event.get("verification") == "failed"
+            or event.get("reasons")
+        ):
+            reasons = event.get("reasons") or ["unknown"]
+            if reasons == ["unknown"] and annotation:
+                reasons = annotation
+            result.append(
+                dict(
+                    id=item["id"],
+                    reasons=reasons,
+                    review=event.get("review"),
+                    verification=event.get("verification"),
+                    codex_fix=bool(event.get("codex_fix")),
+                    time=event.get("event_time"),
+                )
+            )
+    return result
+
+
+def passed(item):
+    return (
+        item["review"] == "passed"
+        and item["verification"] == "passed"
+        and not item.get("issues")
+        and item.get("models") == [item["requested_model"]]
+        and item.get("execution") == "success"
+        and (item.get("schema", 1) < 2 or item.get("applied"))
+    )
+
+
+def functional_pass(first, final_pass, changes):
+    if first.get("issues") or first.get("execution") != "success":
+        return False
+    reasons = {r for change in changes if change["id"] == first["id"] for r in change["reasons"]}
+    if reasons.intersection(("correctness", "test")):
+        return False
+    if not final_pass or "unknown" in reasons:
+        return None
+    return True
+
+
+def chain_cost(steps, final_pass):
+    briefs = [(s.get("projection") or {}).get("brief_bytes") for s in steps]
+    credits = [s.get("progress", {}).get("credits") for s in steps]
+    latest = (steps[-1].get("retention") or {}).get("latest") or {}
+    return dict(
+        brief_bytes=sum(briefs) if all(number(v) for v in briefs) else None,
+        retained_bytes=latest.get("retained_bytes") if final_pass else None,
+        credits=round(sum(credits), 6) if all(progress.amount(v) for v in credits) else None,
+    )
+
+
+def dimension(item, key):
+    if key == "strategy":
+        return item.get("strategy", "standard")
+    return item.get("prompt_version", "legacy")
+
+
+def task_summary(details):
+    full = [d for d in details if d["complete_chain"]]
+    decided = [
+        d for d in full if d["review"] == "failed" or d["verification"] in ("passed", "failed")
+    ]
+    events = [change for d in details for change in d["corrections"]]
+    reasons = Counter(r for e in events for r in e["reasons"])
+    affected = Counter(r for d in details for r in d["reasons"])
+    functional = [d["functional_pass"] for d in full if d["functional_pass"] is not None]
+    measured = [d["usage"] for d in full if d["usage"]]
+    comparable = [d for d in full if d.get("retained_bytes") is not None
+                  and d.get("brief_bytes") is not None]
+    priced = [d for d in decided if d.get("credits") is not None]
+    return dict(
+        count=len(details),
+        brief_comparison_samples=len(comparable),
+        brief_exceeds_retained=sum(d["brief_bytes"] > d["retained_bytes"] for d in comparable),
+        priced_chains=len(priced),
+        credits_per_accepted_chain=ratio(sum(d["credits"] for d in priced),
+                                         sum(d["final_pass"] is True for d in priced)),
+        complete_chains=len(full),
+        decided=len(decided),
+        first_pass=sum(d["first_pass"] for d in full),
+        final_pass=sum(d["final_pass"] is True for d in full),
+        codex_fixes=sum(d["codex_fix"] for d in details),
+        reworked=sum(d["attempts"] > 1 for d in full),
+        functional_pass=sum(functional),
+        functional_samples=len(functional),
+        functional_rate=ratio(sum(functional), len(functional)),
+        first_pass_rate=ratio(sum(d["first_pass"] for d in decided), len(decided)),
+        final_pass_rate=ratio(sum(d["final_pass"] is True for d in decided), len(decided)),
+        codex_fix_rate=ratio(sum(d["codex_fix"] for d in full), len(full)),
+        rework_rate=ratio(sum(d["attempts"] > 1 for d in full), len(full)),
+        correction_events=len(events),
+        reasons=reasons,
+        reason_tasks=affected,
+        reason_coverage=ratio(len(events) - reasons["unknown"], len(events)),
+        retention=retention.summary(full),
+        checks=check_rates(full),
+        median_duration_ms=median(d["duration_ms"] for d in full) if full else None,
+        median_input=median(u["input_tokens"] for u in measured) if measured else None,
+        median_output=median(u["output_tokens"] for u in measured) if measured else None,
+        token_samples=len(measured),
+    )
+
+
+def tasks(items, records):
+    groups = defaultdict(list)
+    for item in items:
+        first = ancestry(item, records)[0]
+        groups[first["id"]].append(item)
+    parents = {r.get("parent") for r in records.values()}
+    details = []
+    for first, steps in groups.items():
+        steps.sort(key=lambda step: (step.get("retry", 0), step["time"]))
+        latest = steps[-1]
+        full = (
+            steps[0]["id"] == first
+            and not steps[0].get("parent")
+            and all(child.get("parent") == parent["id"] for parent, child in pairwise(steps))
+            and latest["id"] not in parents
+        )
+        changes = [change for step in steps for change in corrections(step)]
+        final_pass = passed(latest) if full else None
+        details.append(
+            dict(
+                id=first,
+                task=latest["task"],
+                **chain_cost(steps, final_pass),
+                **{key: dimension(steps[0], key)
+                   if len({dimension(s, key) for s in steps}) == 1 else "mixed"
+                   for key in ("strategy", "prompt")},
+                model=chain_model(steps),
+                project=latest.get("project"),
+                kind=latest.get("kind", "other"),
+                week=week(steps[0]["time"]),
+                runs=[s["id"] for s in steps],
+                attempts=len(steps),
+                duration_ms=sum(s.get("duration_ms", 0) for s in steps),
+                usage=totals(steps) if all(checked_usage(s.get("usage")) for s in steps) else None,
+                checks=[s.get("proposal_check", {}).get("status") for s in steps],
+                first_pass=bool(
+                    full and len(steps) == 1 and passed(steps[0]) and not steps[0].get("codex_fix")
+                ),
+                final_pass=final_pass,
+                functional_pass=functional_pass(steps[0], final_pass, changes) if full else None,
+                complete_chain=full,
+                codex_fix=any(i.get("codex_fix") for i in steps),
+                review=latest["review"],
+                verification=latest["verification"],
+                retention=latest.get("retention") if final_pass else None,
+                corrections=changes,
+                reasons=sorted({r for e in changes for r in e["reasons"]}),
+            )
+        )
+    return dict(**task_summary(details), details=details)
+
+
+def group_by(items, details, columns):
+    # Attribute each call to its provider, but count a cross-provider retry
+    # chain exactly once in the mixed row. Weeks start on Monday in Beijing.
+    calls = defaultdict(list)
+    chains = defaultdict(list)
+    for item in items:
+        keys = dict(
+            project=item["project"],
+            model=observed_model(item),
+            strategy=dimension(item, "strategy"),
+            prompt=dimension(item, "prompt"),
+            kind=item.get("kind", "other"),
+            week=week(item["time"]),
+        )
+        calls[tuple(keys[k] for k in columns)].append(item)
+    for task in details:
+        chains[tuple(task[k] for k in columns)].append(task)
+    rows = []
+    for key in sorted(set(calls) | set(chains)):
+        runs = calls[key]
+        usage = totals(runs)
+        rows.append(
+            dict(
+                by=dict(zip(columns, key, strict=True)),
+                attempts=len(runs),
+                usage=usage,
+                uncached_input=usage["input_tokens"] - usage["cache_read_input_tokens"]
+                if usage
+                else None,
+                usage_missing=sum(not checked_usage(i.get("usage")) for i in runs),
+                duration_ms=sum(i["duration_ms"] for i in runs),
+                tasks=task_summary(chains[key]),
+                exploration=progress.summarize(runs),
+                **interval_summary(runs),
+                **token_summary(runs),
+            )
+        )
+    return rows
+
+
+def compact_tasks(tasks):
+    # Keep the default agent-facing query cheap as the ledger grows.
+    names = (
+        "count",
+        "first_pass",
+        "final_pass",
+        "codex_fixes",
+        "decided",
+        "reworked",
+        "functional_pass",
+        "functional_samples",
+        "reason_coverage",
+        "brief_comparison_samples",
+        "brief_exceeds_retained",
+        "credits_per_accepted_chain",
+        "priced_chains",
+        "reasons",
+    )
+    summary = {name: tasks[name] for name in names}
+    summary["incomplete"] = tasks["count"] - tasks["complete_chains"]
+    latest = tasks["retention"]["latest"]
+    if latest["samples"]:
+        summary["retention"] = {
+            k: latest[k] for k in ("samples", "file_rate", "addition_rate", "deletion_rate")
+        }
+    if tasks["checks"]["enabled"]:
+        summary["checks"] = tasks["checks"]
+    return summary
+
+
+def compact_stats(result):
+    """Keep incomplete measurements visible without printing individual task or turn IDs."""
+    data = {
+        k: result[k]
+        for k in (
+            "model",
+            "attempts",
+            "exploration",
+            "retries",
+            "model_requests",
+            "unverified",
+            "flagged",
+            "attempt_usage_missing",
+            "verification",
+            "usage",
+            "uncached_input",
+            "reasoning_tokens",
+            "other_output_tokens",
+            "reasoning_share",
+            "reasoning_samples",
+            "usage_quality",
+            "budget_exceeded",
+            "budget_samples",
+            "duration_ms",
+            "active_ms",
+            "peak_parallel",
+        )
+    }
+    if "tasks" in result:
+        data["tasks"] = compact_tasks(result["tasks"])
+    if "groups" in result:
+        data["groups"] = [dict(row, tasks=compact_tasks(row["tasks"])) for row in result["groups"]]
+    if "codex" in result:
+        totals = result["codex"]
+        data["codex"] = {
+            k: totals[k]
+            for k in (
+                "complete",
+                "matched_turns",
+                "usage",
+                "quota",
+                "partial_usage",
+                "partial_turns",
+                "coverage",
+                "missing_events",
+            )
+        }
+        for key in ("completed_runs", "partial_runs", "unknown_runs"):
+            data["codex"][key] = len(totals[key])
+    return data
+
+
+def stats(args):
+    if args.days is not None and args.days <= 0:
+        raise ValueError("--days must be positive")
+    cutoff = time.time() - args.days * 86400 if args.days else 0
+    formatted = getattr(args, "format", "json") != "json"
+    grouping = getattr(args, "group_by", None)
+    if formatted and grouping is None:
+        grouping = "model,kind"
+    columns = [] if grouping is None else [key.strip() for key in grouping.split(",")]
+    if set(columns) - {"project", "kind", "model", "week", "strategy", "prompt"} or len(columns) != len(set(columns)):
+        raise ValueError("Use each --group-by field once: project, kind, model, week, strategy, prompt")
+    kind = getattr(args, "kind", None)
+    strategy = getattr(args, "strategy", None)
+    selected = args.project
+    if selected:
+        directory = Path(selected).expanduser().resolve()
+        selected = str(project(directory, True) or directory)
+    records = history()
+    attempts = [
+        metadata(item)
+        for item in records.values()
+        if item["time"] >= cutoff
+        and (not selected or item["project"] == selected)
+        and (not kind or item.get("kind", "other") == kind)
+        and (not strategy or dimension(item, "strategy") == strategy)
+        and (not getattr(args, "thread", None) or item.get("codex_thread") == args.thread)
+        and (not args.model or item["requested_model"] == args.model)
+    ]
+    items = [i for i in attempts if not args.model or i["models"] == [args.model]]
+    counts = totals(items)
+    calls = Counter()
+    for item in items:
+        calls.update(item.get("calls", {}))
+    paths = {
+        (i["project"], path) for i in items for path in i.get("step_paths", i.get("paths", []))
+    }
+    files = sum(i["files"] for i in items)
+    incremental = sum(len(i["step_paths"]) if "step_paths" in i else i["files"] for i in items)
+    result = dict(
+        **token_summary(items),
+        **interval_summary(items),
+        exploration=progress.summarize(items),
+        project=selected or "all",
+        thread=getattr(args, "thread", None),
+        kind=kind or "all",
+        strategy=strategy or "all",
+        model=args.model or "all",
+        days=args.days,
+        runs=len(items),
+        attempts=len(attempts),
+        unverified=sum(i["models"] != [i["requested_model"]] for i in attempts),
+        attempt_ms=sum(i["duration_ms"] for i in attempts),
+        attempt_execution=Counter(i.get("execution", "unknown") for i in attempts),
+        attempt_usage_missing=sum(
+            not checked_usage(i.get("usage"), "cache_read_input_tokens") for i in attempts
+        ),
+        turn_limit_hits=sum(
+            any(s.startswith("Max turns (") for s in i["issues"]) for i in attempts
+        ),
+        execution=Counter(i["execution"] for i in items),
+        flagged=sum(bool(i["issues"]) for i in items),
+        review=Counter(i["review"] for i in items),
+        verification=Counter(i["verification"] for i in items),
+        retries=sum(i["retry"] > 0 for i in items),
+        changed_files=files,
+        file_changes=incremental,
+        unique_files=len(paths) if all("paths" in i for i in items) else None,
+        duration_ms=sum(i["duration_ms"] for i in items),
+        usage=dict(counts),
+        usage_missing=sum(
+            not checked_usage(i.get("usage"), "cache_read_input_tokens") for i in items
+        ),
+        uncached_input=counts["input_tokens"] - counts["cache_read_input_tokens"]
+        if counts
+        else None,
+        tool_calls=sum(calls.values()),
+        calls=dict(calls),
+        model_requests=sum(i["model_requests"] for i in items)
+        if all(number(i.get("model_requests")) for i in items)
+        else None,
+    )
+    if args.tasks or columns or formatted:
+        result["tasks"] = tasks(attempts, records)
+        details = result["tasks"]["details"]
+        if columns:
+            result["groups"] = group_by(items, details, columns)
+        if not getattr(args, "compact", False):
+            result["weeks"] = group_by(items, details, ["week"])
+            result["runs_detail"] = [
+                {
+                    k: item.get(k)
+                    for k in (
+                        "id",
+                        "task",
+                        "time",
+                        "kind",
+                        "requested_model",
+                        "models",
+                        "usage",
+                        "usage_quality",
+                        "reasoning_tokens",
+                        "request_usage",
+                        "budget",
+                        "projection",
+                        "strategy",
+                        "prompt_version",
+                        "progress",
+                        "queue_ms",
+                        "proposal_check",
+                        "duration_ms",
+                    )
+                }
+                for item in attempts
+            ]
+    if args.codex:
+        result["codex"] = codex_totals(attempts, getattr(args, "thread", None))
+        if "tasks" in result and not getattr(args, "compact", False):
+            for task in result["tasks"]["details"]:
+                task["codex_turns"] = [
+                    {k: entry[k] for k in ("thread", "turn", "partial", "shared")}
+                    for entry in result["codex"]["turns"]
+                    if set(task["runs"]).intersection(entry["runs"])
+                ]
+    if formatted:
+        if args.compact:
+            result["tasks"].pop("details")
+        return result
+    return compact_stats(result) if getattr(args, "compact", False) else result

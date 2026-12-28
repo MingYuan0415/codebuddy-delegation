@@ -1,0 +1,4 @@
+interface:
+  display_name: "CodeBuddy Delegation"
+  short_description: "隔离执行 Kimi 或 DeepSeek 任务，审查补丁并对比 Codex 用量"
+  default_prompt: "使用 $codebuddy-delegation 检查当前项目的外派状态、隔离环境和用量建议。"

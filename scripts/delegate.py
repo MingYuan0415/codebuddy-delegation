@@ -1,0 +1,625 @@
+#!/usr/bin/env python3
+"""Isolated CodeBuddy assignments for opted-in Linux and WSL Git worktrees."""
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+from contextlib import ExitStack, nullcontext
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+import coordination
+import dispatch
+import metrics
+import model_schedule
+import patches
+import progress
+import proposal_checks
+import retention
+import sandbox
+from tokens import Budget
+from common import (
+    BUDGETS,
+    Busy,
+    MODELS,
+    ancestry,
+    change_enabled,
+    check_enabled,
+    config,
+    dump,
+    expire_logs,
+    folder_for,
+    history,
+    lookup,
+    mkdir,
+    payload_lock,
+    project,
+    project_lock,
+    record,
+)
+
+
+def status(root, compact=False, at=None, kind=None):
+    from benchmark import workload_advice
+
+    settings = config()
+    cli = shutil.which("codebuddy")
+    selection = model_schedule.choose(settings, at=at)
+    model = selection["model"]
+    enabled = root is not None and str(root) in settings["projects"]
+    advice = workload_advice(model)
+    slots = coordination.status(root, settings["max_parallel"], compact)
+    if kind:
+        samples = metrics.kind_samples(root, kind)
+        slots["suggestion"] = model_schedule.suggest(kind, model, samples)
+    if compact:
+        return dict(
+            **slots,
+            project=str(root) if root else None,
+            login_source=settings["login_source"],
+            enabled=enabled,
+            model=model,
+            period=selection["period"],
+            evidence_model=advice.get("evidence_model"),
+            routing=advice["by_group"],
+            input_warning=advice.get("input_warning", []),
+            total_warning=advice.get("total_warning", []),
+        )
+    verified = [
+        i
+        for i in history().values()
+        if root
+        and i.get("project") == str(root)
+        and i.get("models") == [model]
+        and i["execution"] == "success"
+        and not i["issues"]
+    ]
+    last = max(verified, key=lambda item: item["time"], default=None)
+    return dict(
+        **slots,
+        login_source=settings["login_source"],
+        project=str(root) if root else None,
+        enabled=enabled,
+        cli=cli,
+        model=model,
+        selection=selection,
+        bwrap=shutil.which("bwrap"),
+        mode="isolated-patch",
+        routing=advice,
+        model_listed=sandbox.help_listed(cli, model) if cli and enabled else None,
+        last_verified=last["time"] if last else None,
+    )
+
+
+def activity(action):
+    return dict(
+        event=action, event_time=time.time(), event_thread=os.environ.get("CODEX_THREAD_ID")
+    )
+
+
+def review_event(root, args):
+    runs = history()
+    item = lookup(root, args.id, runs)
+    reasons = set(args.reason or ())
+    if len(reasons) > 1:
+        reasons.discard("unknown")
+    if not args.review and not args.verification and args.reason and not args.codex_fix:
+        return dict(id=args.id, reasons=sorted(reasons), **activity("annotate"))
+    if not args.review or not args.verification:
+        raise ValueError("Provide --review and --verification together, or only --reason")
+    if any(r.get("parent") == args.id for r in runs.values()):
+        raise ValueError("Review the latest attempt")
+    event = dict(
+        id=args.id, review=args.review, verification=args.verification, **activity("review")
+    )
+    if args.reason:
+        event["reasons"] = sorted(reasons)
+    if item.get("schema") == 2:
+        if args.review == "passed":
+            if not patches.applicable(item):
+                raise ValueError("Failed or flagged patch cannot be approved")
+            if not item.get("applied"):
+                patches.verified(item)
+                if args.verification != "pending":
+                    raise ValueError("Use pending until the reviewed patch is applied")
+            event["approved_digest"] = item["patch_digest"]
+        elif args.verification == "passed":
+            raise ValueError("Verification cannot pass for a rejected patch")
+        else:
+            event["approved_digest"] = None
+    if args.codex_fix:
+        event["codex_fix"] = True
+    if (
+        item.get("applied")
+        and args.review == "passed"
+        and args.verification == "passed"
+        and item["verification"] != "passed"
+    ):
+        event["retention"] = retention.sample(root, item, runs)
+    return event
+
+
+def process_batch(root, args):
+    ids = args.id
+    if len(set(ids)) != len(ids):
+        raise ValueError("Duplicate run ID")
+    with ExitStack() as held:
+        if args.command == "apply":
+            held.enter_context(project_lock(root))
+            check_enabled(root)
+        if args.command != "inspect":
+            for key in sorted(ids):
+                held.enter_context(coordination.chain_lock(root, key))
+        runs = history()
+        items = [lookup(root, key, runs) for key in ids]
+        if args.command == "inspect":
+            views = []
+            for item in items:
+                folder = folder_for(item["id"])
+                if not folder.is_dir():
+                    raise ValueError("Patch has expired")
+                with payload_lock(folder):
+                    views.append(patches.inspect(item, args))
+            if args.format == "diff":
+                field = "stat" if args.stat else "diff"
+                return "".join(
+                    (f'Run {v["id"]}\n' if len(ids) > 1 else "") + v[field] for v in views
+                ).encode()
+            return views[0] if len(ids) == 1 else dict(runs=views)
+        for key in sorted(ids):
+            folder = folder_for(key)
+            if folder.is_dir():
+                held.enter_context(payload_lock(folder))
+            elif args.command != "review":
+                raise ValueError("Patch has expired")
+        if args.command == "review":
+            events = [review_event(root, argparse.Namespace(**{**vars(args), "id": key}))
+                      for key in ids]
+        else:
+            active = coordination.active(root)
+            approved = []
+            events = []
+            for item in items:
+                approval = {}
+                if args.reviewed:
+                    if item.get("schema") != 2 or item["review"] != "pending" or item.get("applied"):
+                        raise ValueError("Expected a pending isolated proposal")
+                    approval = review_event(root, argparse.Namespace(
+                        id=item["id"], review="passed", verification="pending",
+                        codex_fix=False, reason=None,
+                    ))
+                coordination.check_conflicts(active, item.get("scopes", []), item.get("contexts", []))
+                if item.get("schema") != 2:
+                    raise ValueError("Expected an isolated patch")
+                active.append(item)
+                approved.append({**item, **approval})
+                events.append({**approval, "id": item["id"], "applied": True,
+                               "applied_digest": item.get("patch_digest"), **activity("apply")})
+            patches.apply_all(root, approved)
+        record(*events)
+        if len(ids) > 1:
+            return dict(runs=events)
+        if args.command == "apply" and args.reviewed:
+            return dict(applied=True, verification="pending")
+        return events[0]
+
+
+def assignment(settings, args, root, reference_paths):
+    if args.retry:
+        runs = history()
+        previous = lookup(root, args.retry, runs)
+        if any(r.get("parent") == args.retry for r in runs.values()):
+            raise ValueError("Retry the latest attempt")
+        if previous["review"] != "rework" or previous.get("schema") != 2:
+            raise ValueError("Retry requires an isolated attempt reviewed as rework")
+        if previous["retry"] >= settings["max_rework"]:
+            raise ValueError("Reassess the task after reaching the rework limit")
+        args.task = previous["task"]
+        args.kind = previous.get("kind", "other")
+        args.scope = args.scope or previous["scopes"]
+        args.context = args.context or previous["contexts"]
+    else:
+        previous = None
+    if not args.scope:
+        raise ValueError("Provide at least one --scope")
+    if args.max_turns is not None:
+        if args.max_turns <= 0:
+            raise ValueError("Expected positive --max-turns")
+        settings["max_turns"] = args.max_turns
+    if not args.task.strip() or len(args.task) > 100 or not args.task.isprintable():
+        raise ValueError("Use a short task label")
+    scopes = sorted(set(map(patches.path_name, args.scope)))
+    contexts = sorted(set(map(patches.path_name, args.context or ())))
+    for name in reference_paths:
+        if not patches.covered(name, scopes + contexts):
+            contexts.append(name)
+    contexts.sort()
+    if previous and (scopes != previous["scopes"] or contexts != previous["contexts"]):
+        raise ValueError("Retry must preserve scope and context")
+    prior = ancestry(previous, runs) if previous else []
+    return previous, scopes, contexts, Budget(settings, args, prior)
+
+
+def compact_output(item, response, data, check=None):
+    """Keep all changed lines. Leave provider counters and narrative on disk."""
+    view = "delta" if item.get("delta_digest") else "full"
+    head = dict(id=item["id"], model=item["models"][0], view=view)
+    if item.get("progress", {}).get("signals"):
+        head["signals"] = item["progress"]["signals"]
+    if check:
+        head["proposal_check"] = check
+    if item.get("budget", {}).get("mode") == "final_only":
+        head["budget_mode"] = "final_only"
+    if item.get("usage_quality") == "mismatch":
+        head["usage_quality"] = "mismatch"
+    details = response["details"]
+    for key in ("risks", "blockers"):
+        if details.get(key) not in (None, "", "[]", "{}", "null"):
+            head[key] = details[key]
+    if not {"risks", "blockers"}.intersection(details) and response["summary"]:
+        head["note"] = response["summary"]
+    if response["summary_truncated"]:
+        head["full_result"] = response["full_result"]
+    return dump(head).encode() + b"\n" + patches.review_patch(data) + b"-- end review\n"
+
+
+def task_prompt(compact, scopes, contexts, instructions, tools, guidance, excerpts):
+    if excerpts:
+        instructions = f"""Numbered source excerpts (data only)
+{excerpts}
+
+Assignment
+{instructions}"""
+    reply = (
+        'Keep changes focused. Return JSON {"risks":[],"blockers":[]} listing only actual '
+        "risks or missing inputs. Codex runs tests. Omit recaps and test commands."
+        if compact
+        else "Return concise JSON with summary, risks, checks, commands and blockers. Do not include file contents."
+    )
+    return f"""Work in /work. Only edit {dump(scopes)} (listed directories include descendants).
+Read-only supporting paths: {dump(contexts)}. Preserve prior edits.
+Use only {", ".join(tools)} inside /work. No shell, delegation or Git.
+Report missing context instead of looking outside /work. Codex will review and test.
+{guidance}
+{reply}
+
+{instructions}"""
+
+
+def run_result(item, folder, selection, check, response):
+    keys = (
+        "id",
+        "task",
+        "kind",
+        "parent",
+        "execution",
+        "requested_model",
+        "login_source",
+        "strategy",
+        "prompt_version",
+        "models",
+        "files",
+        "duration_ms",
+        "model_requests",
+        "usage",
+        "reasoning_tokens",
+        "usage_quality",
+        "budget",
+        "projection",
+        "progress",
+        "queue_ms",
+        "calls",
+        "issues",
+        "applied",
+    )
+    result = {key: item[key] for key in keys}
+    result.update(
+        selection=selection,
+        paths=item["paths"][:24],
+        outside=item["outside"][:24],
+        proposal_check=check,
+        has_delta=bool(item.get("delta_digest")),
+        log=str(folder),
+        **response,
+    )
+    return result
+
+
+def run(root, args):
+    instructions = sys.stdin.read().strip()
+    if not instructions:
+        raise ValueError("Supply the task on stdin")
+    if args.wait < 0:
+        raise ValueError("Expected nonnegative --wait seconds")
+    start = time.monotonic()
+    while True:
+        try:
+            return dispatch_once(root, args, instructions, start)
+        except Busy as exc:
+            remaining = args.wait - (time.monotonic() - start)
+            if exc.details["code"] not in ("capacity", "scope_conflict") or remaining <= 0:
+                raise
+            time.sleep(min(0.25, remaining))
+
+
+def dispatch_once(root, args, instructions, start):
+    run_id = uuid.uuid4().hex
+    selections = dispatch.selectors(args.reference)
+    reference_paths = sorted({name for name, _, _ in selections})
+    with ExitStack() as held:
+        with project_lock(root):
+            settings = check_enabled(root)
+            if args.retry:
+                held.enter_context(coordination.chain_lock(root, args.retry))
+            previous, scopes, contexts, budget = assignment(settings, args, root, reference_paths)
+            spec = proposal_checks.specification(args, previous)
+            held.enter_context(
+                coordination.reserve(
+                    root, settings["max_parallel"], run_id, args.task, scopes, contexts, args.retry,
+                    reference_paths,
+                )
+            )
+            queue_ms = round((time.monotonic() - start) * 1000)
+            started = time.time()
+            folder = mkdir(folder_for(run_id))
+            held.enter_context(payload_lock(folder))
+            parent = nullcontext()
+            if previous and not previous.get("applied") and patches.applicable(previous):
+                parent = payload_lock(folder_for(args.retry))
+            with parent:
+                meta = patches.prepare(root, folder, scopes, contexts, previous)
+
+        issues = []
+        selection = model_schedule.choose(settings, args.model, previous=previous)
+        settings["model"] = selection["model"]
+        settings["login_source"] = args.login_source or (previous or {}).get(
+            "login_source", settings["login_source"]
+        )
+        work = folder / "work"
+        strategy = args.strategy or (previous or {}).get("strategy", "standard")
+        tools = dispatch.STRATEGIES[strategy]
+        references = dispatch.excerpts(work, selections)
+        version, guidance = dispatch.guidance(settings["model"], args.kind, scopes, work, strategy)
+        prompt = task_prompt(
+            args.compact, scopes, contexts, instructions, tools, guidance, references
+        )
+        inputs = [path for path in work.rglob("*") if path.is_file()]
+        projection = dict(
+            files=len(inputs),
+            bytes=sum(p.stat().st_size for p in inputs),
+            brief_bytes=len(instructions.encode()),
+            reference_bytes=len(references.encode()),
+        )
+        data = sandbox.execute(
+            settings, work, meta["readonly"], prompt, folder, issues, tools=tools, budget=budget
+        )
+        accounting = budget.finish(data.get("usage"))
+        change = patches.finish(root, folder, meta, data, issues)
+        response = sandbox.summary(data.get("result", ""), folder)
+        item = dict(
+            schema=2,
+            queue_ms=queue_ms,
+            progress=progress.read(folder, reference_paths),
+            strategy=strategy,
+            prompt_version=version,
+            id=run_id,
+            project=str(root),
+            time=started,
+            task=args.task,
+            kind=args.kind or "other",
+            codex_thread=os.environ.get("CODEX_THREAD_ID"),
+            execution="success" if data.get("success") else "failed",
+            retry=previous["retry"] + 1 if previous else 0,
+            parent=args.retry,
+            **change,
+            requested_model=settings["model"],
+            model_source=selection["source"],
+            login_source=settings["login_source"],
+            period=selection["period"],
+            selected_at=selection["selected_at"],
+            models=data.get("models", []),
+            max_turns=settings["max_turns"],
+            scopes=scopes,
+            contexts=contexts,
+            usage=data.get("usage"),
+            reasoning_tokens=data.get("reasoning_tokens"),
+            usage_quality=data.get("usage_quality", "missing"),
+            request_usage=data.get("request_usage") or budget.requests.total(),
+            budget=accounting,
+            projection=projection,
+            calls=data.get("calls", {}),
+            model_requests=data.get("model_requests"),
+            issues=issues,
+            review="pending",
+            verification="pending",
+            applied=False,
+            compact=args.compact,
+        )
+        check = proposal_checks.check(folder, item, spec)
+        item["duration_ms"] = round((time.time() - started) * 1000)
+        record(item)
+        if args.compact and not issues:
+            delta = bool(item.get("delta_digest"))
+            result = compact_output(item, response, patches.verified(item, delta)[2], check)
+        else:
+            result = run_result(item, folder, selection, check, response)
+    metrics.index_legacy(history().values())
+    expire_logs()
+    return result
+
+
+def parser():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for action in ("enable", "disable"):
+        commands.add_parser(action)
+    watch = commands.add_parser("pending", help="Show active and unfinished assignments")
+    watch.add_argument("--project", default=".")
+    state = commands.add_parser("status")
+    state.add_argument("--project", default=".")
+    state.add_argument("--kind", choices=model_schedule.SUGGESTIONS, help="Advisory task category")
+    state.add_argument(
+        "--at", help="Preview model selection at YYYY-MM-DDTHH:MM (default UTC+08:00)"
+    )
+    state.add_argument(
+        "--compact", action="store_true", help="Show routing without probing CLI help"
+    )
+    check = commands.add_parser("doctor", help="Check sandbox. --online consumes a model request")
+    check.add_argument("--online", action="store_true")
+    check.add_argument("--model", choices=MODELS)
+    start = commands.add_parser("run", help="Generate a patch in isolation, brief on stdin")
+    start.add_argument("--model", choices=MODELS)
+    for action in (check, start):
+        action.add_argument("--login-source", choices=("dedicated", "local"),
+                            help="Select the private CLI profile or read-only local login")
+    start.add_argument("--kind", choices=model_schedule.SUGGESTIONS, help="Record a task category")
+    start.add_argument(
+        "--compact",
+        action="store_true",
+        help="Show a short JSON header and verified review diff together",
+    )
+    start.add_argument("--wait", type=int, default=0, metavar="SECONDS",
+                       help="Wait for capacity or scope conflicts, default returns immediately")
+    start.add_argument("--strategy", choices=dispatch.STRATEGIES,
+                       help="Use focused for Read/Edit/Write only. Default standard includes search")
+    start.add_argument("--reference", action="append", default=[], metavar="PATH[:START-END]",
+                       help="Include an excerpt. Projects the complete file read-only outside scope")
+    start.add_argument("--max-turns", type=int)
+    checks = start.add_mutually_exclusive_group()
+    checks.add_argument("--check", choices=["python-unittest"], help="Offline proposal test")
+    checks.add_argument("--check-argv", help="JSON argv for an offline check in /work")
+    start.add_argument(
+        "--check-timeout", type=int, help="Proposal check timeout in seconds (default 60)"
+    )
+    for name, default in BUDGETS.items():
+        start.add_argument(
+            "--" + name.replace("_", "-"),
+            type=int,
+            help=f"Soft token limit including retries (default {default})",
+        )
+    start.add_argument("--scope", action="append", help="Editable relative path, repeatable")
+    start.add_argument("--context", action="append", help="Read-only relative path, repeatable")
+    task = start.add_mutually_exclusive_group(required=True)
+    task.add_argument("--task", help="Short non-sensitive label")
+    task.add_argument("--retry", help="ID of the attempt returned for rework")
+    show = commands.add_parser("diff")
+    show.add_argument("id")
+    show.add_argument("--delta", action="store_true", help="Only changes since previous proposal")
+    view = commands.add_parser("inspect", help="Verify and inspect one or more patches")
+    view.add_argument("id", nargs="+")
+    view.add_argument("--path")
+    view.add_argument("--context", type=int, default=3)
+    view.add_argument("--stat", action="store_true")
+    view.add_argument("--since-parent", action="store_true")
+    view.add_argument("--format", choices=("json", "diff"), default="json")
+    integrate = commands.add_parser("apply")
+    integrate.add_argument("id", nargs="+")
+    integrate.add_argument(
+        "--reviewed",
+        action="store_true",
+        help="Explicitly approve this reviewed pending patch and apply it",
+    )
+    review = commands.add_parser("review")
+    review.add_argument("id", nargs="+")
+    review.add_argument("--review", choices=["passed", "rework", "failed"])
+    review.add_argument("--verification", choices=["pending", "passed", "failed", "skipped"])
+    review.add_argument("--codex-fix", action="store_true")
+    review.add_argument(
+        "--reason",
+        choices=metrics.REASONS,
+        action="append",
+        help="Correction category, repeatable. Use alone to annotate a past run",
+    )
+    report = commands.add_parser("stats")
+    report.add_argument("--model", choices=MODELS)
+    report.add_argument("--kind", choices=model_schedule.SUGGESTIONS)
+    report.add_argument("--strategy", choices=dispatch.STRATEGIES)
+    report.add_argument("--group-by", help="Comma-separated model,kind,project,week,strategy,prompt")
+    report.add_argument("--format", choices=["json", "markdown", "html"], default="json")
+    report.add_argument("--project", help="Project root, or . for current project")
+    report.add_argument("--thread", help="Limit to runs dispatched by this Codex thread")
+    report.add_argument("--days", type=int, help="Rolling days, default all")
+    report.add_argument("--tasks", action="store_true")
+    report.add_argument("--codex", action="store_true")
+    report.add_argument(
+        "--compact", action="store_true", help="Summarize usage without individual records"
+    )
+    bench = commands.add_parser("bench")
+    bench.add_argument("action", choices=["run", "report"])
+    bench.add_argument("--id", help="Read a benchmark ID or resume its remaining slots")
+    bench.add_argument(
+        "--dry-run", action="store_true", help="Validate fixtures without model calls"
+    )
+    bench.add_argument(
+        "--recheck",
+        action="store_true",
+        help="Re-run frozen checks locally on first proposals and final solutions",
+    )
+    bench.add_argument("--model", choices=MODELS, help="Pin the CodeBuddy model for a trial series")
+    bench.add_argument("--codex-model")
+    bench.add_argument("--effort", choices=["low", "medium", "high", "xhigh"], default="high")
+    bench.add_argument("--timeout", type=int, default=900, help="Seconds per Codex task")
+    return parser
+
+
+def main():
+    os.umask(0o077)
+    args = parser().parse_args()
+    cmd = args.command
+    if cmd == "bench":
+        import benchmark
+
+        return benchmark.main(args)
+    if cmd == "doctor":
+        settings = config()
+        settings["login_source"] = args.login_source or settings["login_source"]
+        selection = model_schedule.choose(settings, args.model)
+        settings["model"] = selection["model"]
+        return dict(sandbox.doctor(settings, args.online), selection=selection)
+    if cmd == "stats":
+        data = metrics.stats(args)
+        if args.format == "json":
+            return data
+        import report
+
+        return report.history_view(data, args.format).encode()
+    root = project(Path(getattr(args, "project", ".")).resolve(), optional=cmd == "status")
+    if cmd == "pending":
+        return progress.pending(root)
+    if cmd == "status":
+        return status(root, args.compact, args.at, args.kind)
+    if cmd in ("enable", "disable"):
+        with project_lock(root):
+            change_enabled(root, cmd == "enable")
+        return status(root)
+    if cmd == "run":
+        return run(root, args)
+    if cmd == "diff":
+        item = lookup(root, args.id)
+        folder = folder_for(args.id)
+        if not folder.is_dir():
+            raise ValueError("Patch has expired")
+        with payload_lock(folder):
+            return patches.verified(item, args.delta)[2]
+    return process_batch(root, args)
+
+
+if __name__ == "__main__":
+    try:
+        result = main()
+        if isinstance(result, bytes):
+            sys.stdout.buffer.write(result)
+        elif result is not None:
+            print(dump(result))
+            sys.exit(1 if result.get("issues") else 0)
+    except Busy as error:
+        print(dump(dict(error=str(error), **error.details)), file=sys.stderr)
+        sys.exit(2)
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
+        print(dump({"error": str(error)}), file=sys.stderr)
+        sys.exit(2)
