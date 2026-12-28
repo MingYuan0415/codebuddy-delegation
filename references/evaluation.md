@@ -9,14 +9,14 @@ python3 "$D" stats --project . --days 30 --tasks --codex --group-by model,kind -
 python3 "$D" stats --project . --days 30 --codex --format html > "$HOME/.local/state/codebuddy-delegation/report.html"
 ```
 
-Run in the target checkout. Omit `--project` for all projects, add `--thread ID` to select the dispatching Codex conversation, or use `--kind tool` for one category. `--days` is a rolling window. The default JSON output includes task details with `--tasks`. `--compact` omits individual records. Markdown and self-contained HTML go to stdout and default to grouping by model and kind. Keep reports private. `--group-by` accepts comma-separated `model`, `kind`, `project`, `week`, `strategy` and `prompt`. Use `--strategy focused` for a single strategy.
+Run in the target checkout. Use `--readonly` to read the ledger without creating directories or lock files. `--thread current` uses `CODEX_THREAD_ID` and reports an error when the ID is missing. Omit `--project` for all projects, add `--thread ID` to select the dispatching Codex conversation, or use `--kind tool` for one category. `--days` is a rolling window. The default JSON output includes task details with `--tasks`. `--compact` omits individual records. Markdown and self-contained HTML go to stdout and default to grouping by model and kind. Keep reports private. `--group-by` accepts comma-separated `model`, `kind`, `project`, `week`, `strategy` and `prompt`. Use `--strategy focused` for a single strategy.
 
 The append-only ledger at `~/.local/state/codebuddy-delegation/usage.jsonl` links attempts by parent ID. Reusing a task label starts a new chain. `--model kimi-k3.2-flash` selects requests for that model. Only matching observations contribute to its verified usage. Attempts include mismatches. A filtered fragment cannot establish a final pass. Use the full chain for scheduled retries that change model. Model groups attribute execution usage to the observed provider and count a cross-model chain once under `mixed`.
 
 - `duration_ms` sums execution times. `active_ms` measures their union and `peak_parallel` counts the maximum overlapping executions. Weeks start on Monday in Beijing. Task medians use complete chains grouped by the first dispatch week. Execution totals use each attempt's own week.
 - `changed_files` keeps the cumulative convention. `file_changes` counts incremental edits and `unique_files` counts distinct project paths. Missing file lists or request counts give unknown values.
 - Uncached input equals input minus cache reads. Reasoning tokens are part of output. `reasoning_share` and `other_output_tokens` cover only runs with valid reasoning details. Some CLI versions omit them. `usage_quality` reports matched, final-only, mismatched or missing counters. Historical logs can enrich old records until the cache expires. `budget_exceeded` counts attempts emitting at least one 100% alert.
-- Local Codex usage comes from session metadata. The collector associates each dispatch interval and timestamped apply or review event with its turn. When a worker spans an interruption, only the two observed endpoint turns are linked. The collector subtracts the preceding cumulative counters and deduplicates by thread and turn ID. Shared turns include other work done in that turn. Older runs can lack timestamps for later actions. Work outside linked turns is unmeasured. `--thread` also filters linked Codex activity by its own thread.
+- Local Codex usage comes from session metadata. The collector associates each dispatch interval and timestamped apply or review event with its turn. When a worker spans an interruption, only the two observed endpoint turns are linked. Within a closed turn the collector deduplicates `token_usage_record` by response ID and checks the sum against the cumulative delta when available. Conflicting records remain unknown. Matching evidence can recover the complete turn following an interruption with no recorded usage. Older logs use cumulative deltas alone where the baseline is unambiguous. Totals count each thread and turn ID pair once. Shared turns include other work done in that turn. Older runs can lack timestamps for later actions. Work outside linked turns is unmeasured. `--thread` also filters linked Codex activity by its own thread.
 - `usage` and `completed_usage` count complete Codex turns. `partial_usage` counts observed deltas up to an explicit abort. `coverage` is the fraction of runs with at least one matched activity. `complete` is false for partial or unmatched events. An active turn, ambiguous boundary, malformed log or counter reset can leave usage unknown. The ledger stores identifiers and counts only for Codex. Keep provider totals separate. Savings require a [matched local baseline](#controlled-evaluation).
 
 ## Exploration costs
@@ -25,9 +25,13 @@ Use `stats --project . --tasks --group-by strategy,prompt` for JSON measurements
 
 `credits_per_accepted_chain` divides the cost of fully priced decided chains, including failures, by their accepted count. `brief_exceeds_retained` compares all user briefs in each accepted chain against retained added bytes at verification. The comparison includes retry briefs and excludes reference excerpts. Retained bytes follow the existing exact-line comparison, including whitespace and line endings. Use `brief_comparison_samples` to check coverage.
 
+`pre_edit_credit_share` uses attempts with both total and pre-edit credits. `tasks.cost` reports credits and the failure share for fully priced decided chains. The cost per 100 retained added lines includes failed chains. It requires retained-line evidence for every priced successful chain and a positive denominator. Compare similar task types and scopes. Line counts alone cannot establish value or time saved.
+
+`tasks.budget_groups` separates decided chains with a 100% alert on any attempt from those within budget and those with incomplete evidence. Each group reports decisions, passes, price coverage and credits. A stream stopped before final counters may have observed request counts only. `budget_stops`, `stopped_request_usage` and `stopped_request_samples` report these separately from finalized usage. Keep unknown charges separate from verified usage.
+
 ## Delivery quality
 
-Use a repeatable `--reason` for each confirmed cause. Supported values are `correctness`, `test`, `performance`, `simplification`, `style`, `integration`, `requirements`, `other` and `unknown`.
+Use a repeatable `--reason` for each confirmed cause. Supported values are `correctness`, `test`, `performance`, `simplification`, `style`, `integration`, `requirements`, `coverage`, `cleanup`, `turn_limit`, `budget`, `other` and `unknown`. Distinguish extra coverage or fixture cleanup from fixing a failing test.
 
 ```sh
 python3 "$D" review ID --review rework --verification skipped --reason test
@@ -40,6 +44,20 @@ A reason-only annotation supplies missing categories for the specified attempt, 
 - `first_pass` requires one verified attempt with no recorded local fix. Strict and final pass rates use `decided` chains with a failed review or a passing or failing verification. `functional_rate` counts verified deliveries without an identified first-attempt functional or test defect. A failed or flagged first execution counts as a miss. Missing reasons leave the result unknown. `functional_samples` gives its denominator. A returned draft and a Codex repair can occur on the same task.
 - Optional [proposal checks](isolation.md#proposal-checks) have separate first and final-retry rates. Timeouts count as failed checks. Skipped and unavailable checks are visible in status counts.
 - The first successful verification of an applied attempt samples the worktree against both the first and the latest candidate. File retention requires identical bytes, mode and existence. For each path the comparison identifies added and deleted line positions relative to the proposal's base. It counts aligned additions still present and deletions of the same base positions still in effect. Repeated lines match by occurrence. Local line counts compare the proposal with the verified version. Later commits do not change these measurements. Missing snapshots and zero denominators give unknown results. Retention describes textual reuse. Review and tests assess correctness.
+
+### Interpreting delivery grades
+
+Grades summarize decided chains and never authorize application. A and F use review outcomes. The remaining grades estimate the size of repairs from the last proposed change and verification snapshot. The change size counts proposed additions and deletions. Retention combines retained additions and deletions. Local change size is the larger of local additions and deletions.
+
+| Grade | Evidence |
+| --- | --- |
+| A | Verified first pass with no recorded local fix and no measured file difference. |
+| B | One attempt, at least 90% retained and local change size at most 20% of the proposal, with no recorded correctness or unknown reason. |
+| C | Other verified repairs, including retries with a retained proposal. |
+| D | Less than half retained or local change size at least the size of the proposal. |
+| F | Failed review or verification. |
+
+D takes precedence over B and C. Missing evidence for a repair leaves its grade unknown. A recorded first pass can still have measured local edits, so grade counts may differ from the historical `first_pass` field. Open or filtered chains have no grade. The JSON task details include the grade and underlying measurements. Use the [isolated workflow](isolation.md#review-and-recovery) to record outcomes.
 
 ## Controlled evaluation
 

@@ -35,6 +35,10 @@ REASONS = (
     "style",
     "integration",
     "requirements",
+    "coverage",
+    "cleanup",
+    "turn_limit",
+    "budget",
     "other",
     "unknown",
 )
@@ -95,6 +99,12 @@ def token_summary(items):
         i for i in items if number(i.get("reasoning_tokens")) and checked_usage(i.get("usage"))
     ]
     budgeted = [i for i in items if i.get("budget")]
+    stopped = [i for i in budgeted if i["budget"].get("stopped")]
+    partial = [checked_usage(i.get("request_usage")) for i in stopped]
+    request_usage = Counter()
+    for usage in partial:
+        if usage is not None:
+            request_usage.update(usage)
     total = sum(i["usage"]["output_tokens"] for i in evidence)
     thought = sum(i["reasoning_tokens"] for i in evidence)
     return dict(
@@ -104,6 +114,9 @@ def token_summary(items):
         reasoning_samples=len(evidence),
         usage_quality=Counter(i.get("usage_quality", "unknown") for i in items),
         budget_samples=len(budgeted),
+        budget_stops=len(stopped),
+        stopped_request_usage=dict(request_usage) or None,
+        stopped_request_samples=sum(u is not None for u in partial),
         budget_exceeded=sum(
             any(a["percent"] == 100 for a in i["budget"]["alerts"]) for i in budgeted
         )
@@ -128,9 +141,19 @@ def turns(path):
     gap = False
     with path.open(encoding="utf8") as f:
         for raw in f:
-            if '"event_msg"' not in raw:
+            if '"event_msg"' not in raw and '"token_usage_record"' not in raw:
                 continue
             event = json.loads(raw)
+            if event.get("type") == "token_usage_record":
+                p = event["payload"]
+                if active and active["id"] == p.get("turn_id"):
+                    key = p.get("response_id")
+                    usage = codex_usage(p.get("usage"))
+                    if not isinstance(key, str) or not key or usage is None:
+                        active["invalid"] = True
+                    elif active["responses"].setdefault(key, usage) != usage:
+                        active["invalid"] = True
+                continue
             if event.get("type") != "event_msg":
                 continue
             p = event["payload"]
@@ -143,7 +166,9 @@ def turns(path):
                     id=p.get("turn_id"),
                     start=stamp,
                     before=last,
-                    invalid=gap or active is not None,
+                    invalid=active is not None,
+                    gap=gap,
+                    responses={},
                     count=0,
                 )
             elif kind == "token_count":
@@ -154,7 +179,7 @@ def turns(path):
                 if active:
                     if now is None or (last and any(now[k] < last[k] for k in now)):
                         active["invalid"] = True
-                    if now and last is None:
+                    if now and last is None and not active["responses"]:
                         # First turn must start at zero, not midway through a compacted log.
                         if now != codex_usage(info.get("last_token_usage")):
                             active["invalid"] = True
@@ -162,20 +187,30 @@ def turns(path):
                 last = now
                 gap = now is None
             elif active:
-                if (
-                    not active["invalid"]
-                    and active["count"]
-                    and active["id"]
-                    and p.get("turn_id") == active["id"]
-                    and last
-                ):
-                    delta = {k: v - (active["before"] or {}).get(k, 0) for k, v in last.items()}
-                    if codex_usage(delta) == delta:
-                        yield Turn(
-                            active["id"], active["start"], stamp, delta, kind == "turn_aborted"
-                        )
+                if active["id"] and p.get("turn_id") == active["id"] and not active["invalid"]:
+                    usage = turn_usage(active, last)
+                    if usage is not None:
+                        yield Turn(active["id"], active["start"], stamp, usage, kind == "turn_aborted")
                 gap = not active["count"] or last is None
                 active = None
+
+
+def turn_usage(active, last):
+    """Reconcile response IDs with the cumulative counter, including after a silent abort."""
+    total = Counter()
+    for counts in active["responses"].values():
+        total.update(counts)
+    if not active["count"]:
+        return dict(total) or None
+    if last is None:
+        return None
+    delta = {k: v - (active["before"] or {}).get(k, 0) for k, v in last.items()}
+    if codex_usage(delta) != delta:
+        return None
+    if total:
+        return dict(total) if total == delta else None
+    # Without response IDs the previous turn may have consumed unreported tokens.
+    return None if active["gap"] else delta
 
 
 def thread_turns(thread):
@@ -307,8 +342,8 @@ def chain_model(steps):
     return next(iter(models)) if len(models) == 1 else "mixed"
 
 
-def kind_samples(root, kind):
-    records = history()
+def kind_samples(root, kind, readonly=False):
+    records = history(readonly=readonly)
     sample = [
         i for i in records.values() if i.get("project") == str(root) and i.get("kind") == kind
     ]
@@ -422,6 +457,62 @@ def dimension(item, key):
     return item.get("prompt_version", "legacy")
 
 
+def delivery_grade(task):
+    """Estimate rework from verified text and review events, never from token counts."""
+    if not task["complete_chain"]:
+        return None
+    if not task["final_pass"]:
+        if task["review"] == "failed" or task["verification"] == "failed":
+            return "F"
+        return None
+    sample = (task.get("retention") or {}).get("latest")
+    if (task["first_pass"] and not task["reasons"]
+            and (not sample or sample["files"] == sample["identical_files"])):
+        return "A"
+    if not sample:
+        return None
+    proposed = sample["added_lines"] + sample["deleted_lines"]
+    if not proposed:
+        return None
+    kept = sample["retained_additions"] + sample["retained_deletions"]
+    local = max(sample["local_additions"], sample["local_deletions"])
+    if 2 * kept < proposed or local >= proposed:
+        return "D"
+    if (task["attempts"] == 1 and 10 * kept >= 9 * proposed and 5 * local <= proposed
+            and not set(task["reasons"]).intersection({"correctness", "unknown"})):
+        return "B"
+    return "C"
+
+
+def delivery_cost(decided):
+    """Include rejected work in unit cost and expose missing price/retention evidence."""
+    priced = [d for d in decided if d["credits"] is not None]
+    failed = [d for d in priced if not d["final_pass"]]
+    credits = round(sum(d["credits"] for d in priced), 6) if priced else None
+    wasted = round(sum(d["credits"] for d in failed), 6) if priced else None
+    samples = [(d["retention"] or {}).get("latest") for d in priced if d["final_pass"]]
+    retained = [s["retained_additions"] for s in samples if s]
+    complete = len(retained) == len(samples)
+    return dict(
+        credits=credits,
+        failed_credits=wasted,
+        failed_credit_share=ratio(wasted, credits),
+        retained_line_samples=len(retained),
+        credits_per_100_retained_lines=ratio(100 * credits, sum(retained))
+        if complete and credits is not None else None,
+    )
+
+
+def budget_groups(decided):
+    for key, flag in (("exceeded", True), ("within", False), ("unknown", None)):
+        rows = [d for d in decided if d["budget_exceeded"] is flag]
+        if rows:
+            priced = [d for d in rows if d["credits"] is not None]
+            yield key, dict(count=len(rows), passed=sum(d["final_pass"] for d in rows),
+                            priced=len(priced),
+                            credits=round(sum(d["credits"] for d in priced), 6) if priced else None)
+
+
 def task_summary(details):
     full = [d for d in details if d["complete_chain"]]
     decided = [
@@ -437,6 +528,9 @@ def task_summary(details):
     priced = [d for d in decided if d.get("credits") is not None]
     return dict(
         count=len(details),
+        grades=Counter(d["grade"] or "unknown" for d in decided),
+        cost=delivery_cost(decided),
+        budget_groups=dict(budget_groups(decided)),
         brief_comparison_samples=len(comparable),
         brief_exceeds_retained=sum(d["brief_bytes"] > d["retained_bytes"] for d in comparable),
         priced_chains=len(priced),
@@ -486,10 +580,14 @@ def tasks(items, records):
         )
         changes = [change for step in steps for change in corrections(step)]
         final_pass = passed(latest) if full else None
+        limits = [step.get("budget") for step in steps]
+        exceeded = any(a["percent"] == 100 for b in limits if b for a in b["alerts"])
+        measured = all(limits) and all(not b.get("missing_attempts") for b in limits)
         details.append(
             dict(
                 id=first,
                 task=latest["task"],
+                budget_exceeded=exceeded if exceeded or measured else None,
                 **chain_cost(steps, final_pass),
                 **{key: dimension(steps[0], key)
                    if len({dimension(s, key) for s in steps}) == 1 else "mixed"
@@ -517,6 +615,7 @@ def tasks(items, records):
                 reasons=sorted({r for e in changes for r in e["reasons"]}),
             )
         )
+        details[-1]["grade"] = delivery_grade(details[-1])
     return dict(**task_summary(details), details=details)
 
 
@@ -576,6 +675,9 @@ def compact_tasks(tasks):
         "brief_exceeds_retained",
         "credits_per_accepted_chain",
         "priced_chains",
+        "grades",
+        "cost",
+        "budget_groups",
         "reasons",
     )
     summary = {name: tasks[name] for name in names}
@@ -613,6 +715,10 @@ def compact_stats(result):
             "usage_quality",
             "budget_exceeded",
             "budget_samples",
+            "budget_stops",
+            "stopped_request_usage",
+            "stopped_request_samples",
+            "turn_limit_hits",
             "duration_ms",
             "active_ms",
             "peak_parallel",
@@ -659,7 +765,11 @@ def stats(args):
     if selected:
         directory = Path(selected).expanduser().resolve()
         selected = str(project(directory, True) or directory)
-    records = history()
+    if getattr(args, "thread", None) == "current":
+        args.thread = os.environ.get("CODEX_THREAD_ID")
+        if not args.thread:
+            raise ValueError("--thread current requires CODEX_THREAD_ID")
+    records = history(readonly=True) if getattr(args, "readonly", False) else history()
     attempts = [
         metadata(item)
         for item in records.values()
@@ -746,6 +856,9 @@ def stats(args):
                         "request_usage",
                         "budget",
                         "projection",
+                        "max_turns",
+                        "limit_draft",
+                        "resumed_draft",
                         "strategy",
                         "prompt_version",
                         "progress",

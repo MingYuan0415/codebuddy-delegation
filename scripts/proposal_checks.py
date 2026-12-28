@@ -1,8 +1,10 @@
 """Run an optional host-selected check in a fresh, offline copy of a proposal."""
 
 import json
+import re
 import shutil
 import subprocess
+import sysconfig
 import tempfile
 import time
 from pathlib import Path
@@ -11,37 +13,59 @@ import patches
 import sandbox
 from common import digest, dump, folder_for, read_json, write_json
 
-# A projection often contains nested tests without their package marker files.
-UNITTEST = """\
-import importlib.util
-import pathlib
-import sys
-import unittest
+CHECKS = ("auto", "none", "python-unittest", "python-syntax", "c-syntax", "c-test", "markdown")
+RUNNER = Path(__file__).with_name("check_runner.py")
+PACKAGE_ROOT = "/opt/check-packages"
 
-root = pathlib.Path.cwd()
-suite = unittest.TestSuite()
-for index, file in enumerate(sorted(root.rglob('test*.py'))):
-    parent = file.parent
-    while parent != root and (parent / '__init__.py').is_file():
-        parent = parent.parent
-    sys.path[:0] = [str(parent), str(file.parent)]
-    name = '.'.join(file.relative_to(parent).with_suffix('').parts)
-    if parent == file.parent:
-        name = f'proposal_test_{index}'
-    spec = importlib.util.spec_from_file_location(name, file)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    suite.addTests(unittest.TestLoader().loadTestsFromModule(module))
-if not suite.countTestCases():
-    sys.exit('No unittest cases found in the projection')
-sys.exit(not unittest.TextTestRunner().run(suite).wasSuccessful())
-"""
+
+def package_mounts(names):
+    """Resolve only selected installed package directories for the offline process."""
+    roots = {Path(sysconfig.get_path(key)).resolve() for key in ("purelib", "platlib")}
+    mounts = []
+    for name in sorted(set(names)):
+        if not re.fullmatch(r"[A-Za-z_]\w*(?:\.libs)?", name):
+            raise ValueError(f"Expected an installed Python package directory: {name}")
+        matches = [root / name for root in roots if (root / name).is_dir()]
+        if len(matches) != 1:
+            raise ValueError(f"Missing or ambiguous check package: {name}")
+        path = matches[0]
+        if path.resolve() != path or not (name.endswith(".libs") or (path / "__init__.py").is_file()):
+            raise ValueError(f"Invalid check package directory: {name}")
+        mounts.extend(["--ro-bind", str(path), f"{PACKAGE_ROOT}/{name}"])
+    if mounts:
+        mounts.extend(["--setenv", "PYTHONPATH", PACKAGE_ROOT, "--setenv", "PYTHONDONTWRITEBYTECODE", "1"])
+    return mounts
+
+
+def selected(spec, folder, item):
+    """Resolve the recipe anew on every attempt, from verified changed paths."""
+    mode = spec["kind"]
+    if mode == "argv" or "argv" in spec:  # Includes previously saved unittest commands.
+        return spec
+    if mode == "none":
+        return None
+    tests = item["kind"] in ("test", "regression") or all(
+        "tests" in Path(p).parts or Path(p).name.startswith("test_") or Path(p).stem.endswith("_test")
+        for p in item["paths"]
+    )
+    extensions = {
+        "auto": {".py", ".md", ".c"} if tests else {".py", ".md"},
+        "python-unittest": {".py"}, "python-syntax": {".py"},
+        "c-test": {".c"}, "c-syntax": {".c"}, "markdown": {".md"},
+    }
+    names = [p for p in item["paths"] if Path(p).suffix.lower() in extensions[mode]
+             and (folder / "work" / p).is_file()]
+    if mode == "auto" and not names:
+        return None
+    if mode == "auto" and tests:
+        mode = "auto-tests"
+    return dict(spec, builtin=True, argv=["/usr/bin/python3", "-I", "-B", "-c",
+                                        RUNNER.read_text(), mode, dump(names)])
 
 
 def specification(args, previous):
     if args.check:
-        spec = dict(kind=args.check, argv=["/usr/bin/python3", "-B", "-c", UNITTEST])
+        spec = dict(kind=args.check)
     elif args.check_argv is not None:
         argv = json.loads(args.check_argv)
         if (
@@ -56,23 +80,41 @@ def specification(args, previous):
         spec = read_json(folder_for(previous["id"]) / "check.json")
         if digest(dump(spec).encode()) != previous["check_digest"]:
             raise ValueError("Retry check changed. Supply the intended check again")
-    elif args.check_timeout is not None:
-        raise ValueError("--check-timeout requires a proposal check")
     else:
-        return None
+        spec = dict(kind="auto")
     if args.check_timeout is not None and args.check_timeout <= 0:
         raise ValueError("Expected positive --check-timeout")
+    if args.check_package:
+        spec["packages"] = sorted(set(args.check_package))
+    if args.check_context:
+        spec["contexts"] = sorted(set(map(patches.path_name, args.check_context)))
+    if spec["kind"] == "none" and (spec.get("packages") or spec.get("contexts")):
+        raise ValueError("Check inputs need an enabled proposal check")
+    if spec.get("packages"):
+        package_mounts(spec["packages"])
     spec["timeout"] = args.check_timeout or spec.get("timeout", 60)
     return spec
 
 
-def run_check(folder, meta, spec, expected):
+def run_check(folder, meta, spec, expected, extra=None):
     with tempfile.TemporaryDirectory() as d, tempfile.TemporaryFile() as output:
         copy = Path(d) / "candidate"
         shutil.copytree(folder / "work", copy)
-        if patches.snapshot_digest(patches.tree(copy)) != expected:
+        candidate = patches.tree(copy)
+        if patches.snapshot_digest(candidate) != expected:
             raise ValueError("Candidate changed while preparing the check")
-        cmd = sandbox.environment("/usr/bin/python3", copy, meta["readonly"], network=False)
+        readonly = list(meta["readonly"])
+        if extra:
+            # Inputs for offline validation are never present in the model's /work.
+            source = folder / "check-inputs" / "base"
+            if patches.tree(source) != extra["files"]:
+                raise ValueError("Offline check inputs changed")
+            shutil.copytree(source, copy, dirs_exist_ok=True)
+            if patches.tree(copy) != {**candidate, **extra["files"]}:
+                raise ValueError("Offline check inputs changed while copying")
+            readonly.extend(extra["readonly"])
+        cmd = sandbox.environment("/usr/bin/python3", copy, readonly, network=False)
+        cmd[-1:-1] = package_mounts(spec.get("packages", []))
         process = subprocess.run(
             cmd + spec["argv"],
             cwd=copy,
@@ -83,24 +125,42 @@ def run_check(folder, meta, spec, expected):
             check=False,
         )
         if not process.returncode:
+            if spec.get("builtin"):
+                output.seek(max(0, output.tell() - 256))
+                lines = output.read().decode("utf8", errors="replace").splitlines()
+                if not lines or not lines[-1].startswith("proposal-check "):
+                    return "failed", "The proposal check exited before reporting its result"
+                return "passed", lines[-1].removeprefix("proposal-check ")[:160]
             return "passed", ""
         output.seek(max(0, output.tell() - 2048))
         tail = output.read().decode("utf-8", errors="replace").strip()
-        status = "unavailable" if tail.startswith("bwrap:") else "failed"
+        unavailable = tail.startswith("bwrap:") or (
+            spec["kind"] == "auto" and (
+                "ModuleNotFoundError:" in tail or "No such file or directory" in tail
+                or "ImportError: cannot import name" in tail
+                or "undefined reference to" in tail
+            )
+        )
+        status = "unavailable" if unavailable else "failed"
         return status, tail[-600:] or f"Exit {process.returncode}"
 
 
-def check(folder, item, spec):
+def check(folder, item, spec, extra=None):
     if not spec:
         return None
     write_json(folder / "check.json", spec)
     item["check_digest"] = digest(dump(spec).encode())
+    if spec["kind"] == "none" or (spec["kind"] == "auto" and not patches.applicable(item)):
+        return None
     started = time.monotonic()
     status, summary = "skipped", ""
     if patches.applicable(item):
         try:
             _, meta, _ = patches.verified(item)
-            status, summary = run_check(folder, meta, spec, item["candidate_digest"])
+            recipe = selected(spec, folder, item)
+            if recipe is None:
+                return None
+            status, summary = run_check(folder, meta, recipe, item["candidate_digest"], extra)
         except subprocess.TimeoutExpired:
             status, summary = "timeout", f"Check exceeded {spec['timeout']} seconds"
         except (OSError, ValueError) as error:
@@ -108,6 +168,14 @@ def check(folder, item, spec):
     result = dict(
         kind=spec["kind"], status=status, duration_ms=round((time.monotonic() - started) * 1000)
     )
+    if summary and status == "passed":
+        try:
+            checks = json.loads(summary)
+            if isinstance(checks, list) and all(c in CHECKS for c in checks):
+                result["performed"] = checks
+        except ValueError:
+            pass
+        summary = ""
     item["proposal_check"] = result
     if summary:
         result = dict(result, summary=summary)

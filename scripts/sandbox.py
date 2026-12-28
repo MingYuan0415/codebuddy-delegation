@@ -14,7 +14,7 @@ import uuid
 from pathlib import Path
 
 from common import PROFILE, TOOLS, dump, mkdir, write_json
-from tokens import checked_usage, measure, number, stages
+from tokens import BudgetStop, checked_usage, measure, number, stages
 
 
 AUTH = ".local/share/CodeBuddyExtension/Data/Public/auth"
@@ -358,6 +358,9 @@ def execute(settings, work, context, prompt, folder, issues, tools=TOOLS, budget
         code = invoke(cmd, prompt, folder, settings["timeout_seconds"], budget)
         if code:
             issues.append(f"Isolated CLI exit {code}")
+    except BudgetStop as stop:
+        issues.append(str(stop))
+        return {}
     except subprocess.TimeoutExpired:
         issues.append("CLI timeout")
     except KeyboardInterrupt:
@@ -385,8 +388,10 @@ def execute(settings, work, context, prompt, folder, issues, tools=TOOLS, budget
     if limit not in issues and limit.lower() in str(data["errors"]).lower():
         issues.append(limit)
     data["success"] = not issues and data["success"]
-    if not data["success"] or data["denials"]:
-        issues.append("CLI failed or permissions denied")
+    if data["denials"]:
+        issues.append("CLI permissions denied")
+    if not data["success"] and not issues:
+        issues.append("CLI failed")
     if data["models"] != [settings["model"]]:
         issues.append("Unexpected or unverified model")
     if set(data["calls"]) - set(tools):

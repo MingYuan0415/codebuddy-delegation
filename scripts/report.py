@@ -323,6 +323,10 @@ def seconds(value):
     return "—" if value is None else f"{value / 1000:,.2f}"
 
 
+def price(value):
+    return num(round(value, 4) if value is not None else None)
+
+
 def historical_tables(data):
     tasks = data["tasks"]
     usage = data["usage"]
@@ -358,7 +362,7 @@ def historical_tables(data):
     )
     yield (
         "用量覆盖",
-        ["用量缺失", "请求汇总差异", "推理明细样本", "预算样本", "触发超限的执行"],
+        ["用量缺失", "请求汇总差异", "推理明细样本", "预算样本", "超限执行", "预算中止", "轮次耗尽"],
         [
             [
                 data["usage_missing"],
@@ -366,9 +370,19 @@ def historical_tables(data):
                 data["reasoning_samples"],
                 data["budget_samples"],
                 num(data["budget_exceeded"]),
+                data["budget_stops"],
+                data["turn_limit_hits"],
             ]
         ],
     )
+    if data["budget_stops"]:
+        observed = data["stopped_request_usage"] or {}
+        yield (
+            "预算中止前的请求计数（单列，未计入最终用量）",
+            ["样本", "已观测输入", "已观测输出"],
+            [[data["stopped_request_samples"], num(observed.get("input_tokens")),
+              num(observed.get("output_tokens"))]],
+        )
     yield (
         "交付质量",
         [
@@ -394,15 +408,36 @@ def historical_tables(data):
             ]
         ],
     )
+    yield (
+        "交付分级",
+        ["A 直接通过", "B 少量修正", "C 返修", "D 大幅改写", "F 未通过", "证据不足"],
+        [[tasks["grades"].get(g, 0) for g in ("A", "B", "C", "D", "F", "unknown")]],
+    )
+    if tasks["budget_groups"]:
+        names = {"exceeded": "超限", "within": "未超限", "unknown": "用量不完整"}
+        yield (
+            "预算与采用情况",
+            ["预算", "已判定", "采用", "计价样本", "Credits"],
+            [[names[k], g["count"], g["passed"], g["priced"], price(g["credits"])]
+             for k, g in tasks["budget_groups"].items()],
+        )
     if data.get("exploration", {}).get("samples"):
         costs = data["exploration"]
         yield (
             "编辑前探索",
-            ["执行样本", "首次编辑轮次中位数", "轮次样本", "无编辑", "编辑前 Credits", "额度样本"],
+            ["执行样本", "首次编辑轮次中位数", "轮次样本", "无编辑", "编辑前 Credits", "额度样本", "编辑前占比"],
             [[costs["samples"], num(costs["first_edit_turn_median"]), costs["first_edit_samples"],
-              costs["no_edit"], num(costs["pre_edit_credits"]), costs["pre_edit_samples"]]],
+              costs["no_edit"], num(costs["pre_edit_credits"]), costs["pre_edit_samples"],
+              rate(costs["pre_edit_credit_share"])]],
         )
         per_chain = tasks["credits_per_accepted_chain"]
+        cost = tasks["cost"]
+        yield (
+            "已判定任务成本",
+            ["Credits", "未通过 Credits", "未通过占比", "每百行保留新增 Credits", "保留样本"],
+            [[price(cost["credits"]), price(cost["failed_credits"]), rate(cost["failed_credit_share"]),
+              price(cost["credits_per_100_retained_lines"]), cost["retained_line_samples"]]],
+        )
         yield (
             "任务成本",
             ["每条通过链 Credits", "已计价任务链", "说明长于保留内容", "可比较样本"],
@@ -516,6 +551,15 @@ def historical_tables(data):
             rows,
         )
         if key == "groups":
+            yield (
+                "分组成本与保留率",
+                headers + ["计价样本", "每个通过任务 Credits", "未通过占比", "保留新增", "每百行保留新增 Credits"],
+                [[*g["by"].values(), g["tasks"]["priced_chains"],
+                  price(g["tasks"]["credits_per_accepted_chain"]),
+                  rate(g["tasks"]["cost"]["failed_credit_share"]),
+                  rate(g["tasks"]["retention"]["latest"]["addition_rate"]),
+                  price(g["tasks"]["cost"]["credits_per_100_retained_lines"])] for g in groups],
+            )
             reasons = []
             for group in groups:
                 summary = group["tasks"]
@@ -528,7 +572,7 @@ def historical_tables(data):
     if tasks.get("details"):
         yield (
             "任务明细",
-            ["任务", "模型", "类型", "执行", "累计秒", "审核", "验证", "修正原因"],
+            ["任务", "模型", "类型", "执行", "累计秒", "审核", "验证", "等级", "Credits", "修正原因"],
             [
                 [
                     d["task"],
@@ -538,6 +582,8 @@ def historical_tables(data):
                     seconds(d["duration_ms"]),
                     d["review"],
                     d["verification"],
+                    d["grade"] or "—",
+                    price(d["credits"]),
                     ", ".join(d["reasons"]) or "—",
                 ]
                 for d in tasks["details"]

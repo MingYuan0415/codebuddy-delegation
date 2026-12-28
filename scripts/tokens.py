@@ -3,7 +3,8 @@
 import sys
 from collections import Counter
 
-from common import BUDGETS, dump
+from activity import Tracker
+from common import BUDGETS, dump, write_json
 
 CACHE = "cache_read_input_tokens"
 
@@ -162,6 +163,10 @@ def dimensions(usage):
     )
 
 
+class BudgetStop(RuntimeError):
+    """Stop this isolated execution. The incomplete stream cannot authorize a patch."""
+
+
 class Budget:
     def __init__(self, settings, args, prior):
         self.task = args.task
@@ -173,8 +178,16 @@ class Budget:
         self.sent = set()
         self.alerts = []
         self.live = False
+        self.tracker = Tracker()
+        self.folder = None
+        self.policy = args.budget_policy or settings["budget_policy"]
+        self.advice = None
+        self.stopped = None
+        self.stalled_since = None
         for item in prior:
             budget = item.get("budget", {})
+            if not args.budget_policy:
+                self.policy = budget.get("policy", self.policy)
             self.limits.update(budget.get("limits", {}))
             for alert in budget.get("alerts", []):
                 self.sent.add((alert["metric"], alert["limit"], alert["percent"]))
@@ -190,6 +203,10 @@ class Budget:
                 if value < 1:
                     raise ValueError("Expected positive --" + key.replace("_", "-"))
                 self.limits[key.removeprefix("budget_")] = value
+        if self.policy == "stop" and any(
+            value >= self.limits[key] for key, value in self.previous.items()
+        ):
+            raise ValueError("Retry already at its stop budget. Reassess or set a new limit")
 
     def warn(self, usage, source):
         totals = dict(self.previous)
@@ -215,17 +232,46 @@ class Budget:
     def observe(self, event):
         if event.get("type") == "result":
             return
+        self.tracker.observe(event)
         self.requests.observe(event)
         total = self.requests.total()
         if total:
             self.live = True
-            self.warn(total, "stream")
+            totals = self.warn(total, "stream")
+            reached = sorted(k for k, v in totals.items() if v >= self.limits[k])
+            turns = len(self.requests.rows)
+            stalled = self.tracker.stalled(turns)
+            # Usage can precede tool calls for the same response. Give those calls a
+            # chance to make progress before acting on a suspected stall.
+            if not stalled or not reached:
+                self.stalled_since = None
+            elif self.stalled_since is None:
+                self.stalled_since = turns
+            confirmed = self.stalled_since is not None and turns > self.stalled_since
+            if reached and (self.policy == "stop" or (self.policy == "stalled" and confirmed)):
+                self.stopped = stalled or "limit"
+                raise BudgetStop("Budget stopped execution: " + self.stopped)
+            signals = self.tracker.signals()
+            if reached or stalled or signals or self.alerts:
+                action = ("check_inputs_or_split" if stalled or signals else
+                          "finish_or_split" if reached else "check_progress")
+                notice = dict(action=action, limits_reached=reached, stalled=stalled, signals=signals)
+                if self.advice != notice:
+                    if self.folder:
+                        write_json(self.folder / "advice.json", notice)
+                    if stalled and (self.advice or {}).get("stalled") != stalled:
+                        print(dump(dict(event="progress", task=self.task, **notice)),
+                              file=sys.stderr, flush=True)
+                    self.advice = notice
 
     def finish(self, usage):
         valid = checked_usage(usage)
         total = self.warn(valid or self.requests.total(), "final")
         return dict(
             limits=self.limits,
+            policy=self.policy,
+            stopped=self.stopped,
+            advice=self.advice,
             totals=total or None,
             alerts=self.alerts,
             mode="stream" if self.live else "final_only",

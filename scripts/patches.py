@@ -235,11 +235,23 @@ def check_originals(root, meta, touched):
             raise ValueError(f"Worktree changed since snapshot: {name}")
 
 
-def prepare(root, folder, scopes, contexts, previous=None):
+def resumable(item):
+    """Only a final, model-verified turn-limit result can seed an explicit draft retry."""
+    return bool(
+        item.get("limit_draft") and item.get("execution") == "failed"
+        and item.get("schema") == 2 and item.get("patch_digest")
+        and not item.get("applied") and not item.get("outside")
+        and item.get("models") == [item.get("requested_model")]
+        and item.get("issues") == [f"Max turns ({item.get('max_turns')}) exceeded"]
+    )
+
+
+def prepare(root, folder, scopes, contexts, previous=None, *, resume=False):
     if any(covered(p, contexts) for p in scopes) or any(covered(p, scopes) for p in contexts):
         raise ValueError("Editable scope and read-only context must be disjoint")
-    # A rejected draft must never introduce edits into a later clean proposal.
-    if previous and not previous.get("applied") and applicable(previous):
+    if resume and (not previous or not resumable(previous) or previous["review"] != "rework"):
+        raise ValueError("Expected a verified turn-limit draft marked for rework")
+    if previous and not previous.get("applied") and (applicable(previous) or resume):
         old, meta, _ = verified(previous)
         if scopes != meta["scopes"] or contexts != meta["contexts"]:
             raise ValueError("Keep the same scope and context for a retry")
@@ -411,8 +423,18 @@ def inspect(item, args):
                      context=args.context, path=path, stat=args.stat)
     return dict(id=item["id"], view="delta" if delta else "full",
                 paths=[path] if path else paths, issues=item["issues"],
+                proposal_check=item.get("proposal_check"), resumable=resumable(item),
                 signals=item.get("progress", {}).get("signals", {}),
                 **{"stat" if args.stat else "diff": data.decode("utf-8")})
+
+
+def check_inputs(root, folder, meta, item):
+    check_originals(root, meta, item["paths"])
+    if item.get("check_contexts"):
+        extra = read_json(folder / "check-inputs" / "before.json")
+        if snapshot_digest(extra) != item.get("check_inputs_digest"):
+            raise ValueError("Check input snapshot changed")
+        check_originals(root, extra, [])
 
 
 def approved(root, item):
@@ -424,7 +446,7 @@ def approved(root, item):
     ):
         raise ValueError("Expected an unapplied, clean, reviewed patch")
     folder, meta, data = verified(item)
-    check_originals(root, meta, item["paths"])
+    check_inputs(root, folder, meta, item)
     return folder, meta, data
 
 
@@ -455,8 +477,8 @@ def apply_all(root, items):
         if {p: v[1] for p, v in actual.items()} != {p: v[1] for p, v in expected.items()}:
             raise ValueError("Patch cannot reproduce reviewed content")
         replay(root, "--check")
-        for item, (_, meta, _) in zip(items, checked, strict=True):
-            check_originals(root, meta, item["paths"])
+        for item, (folder, meta, _) in zip(items, checked, strict=True):
+            check_inputs(root, folder, meta, item)
         replay(root)
     for item in items:
         for name in item["paths"]:

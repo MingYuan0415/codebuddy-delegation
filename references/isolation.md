@@ -43,15 +43,42 @@ Each process registers its normalized paths and takes a private snapshot under a
 
 Diff inspection and unrelated reviews can proceed during other runs. Applications are serialized per checkout. The runner checks for conflicts with active reservations and validates the affected inputs again. A completed proposal reserves no paths. Integrate required dependencies before taking a dependent snapshot.
 
+Use `run-batch` for independent new assignments. Pass a JSON array on stdin. Each object needs a unique `task`, an editable `scope` array and a `brief`. A batch-wide `--model` must agree with individual choices. Omit it for scheduled dispatch.
+
+| Optional row fields | Type |
+| --- | --- |
+| `context`, `reference`, `check_argv`, `check_context`, `check_package` | Arrays of strings |
+| `model`, `kind`, `strategy`, `check`, `budget_policy`, `login_source` | Strings |
+| `check_timeout`, `max_turns`, `budget_input`, `budget_uncached`, `budget_output` | Positive integers |
+
+```sh
+python3 "$D" run-batch --dry-run <<'JOBS'
+[
+  {"task":"parser-cases","kind":"test","scope":["tests/test_parser.py"],
+   "context":["src/parser.py"],"strategy":"focused","brief":"Cover empty and nonempty input."},
+  {"task":"parser-docs","kind":"docs","scope":["docs/parser.md"],
+   "context":["src/parser.py"],"brief":"Document the accepted types and return values."}
+]
+JOBS
+```
+
+Replace the example paths with the selected project files. Omit `--dry-run` to dispatch. The batch validates every projection and checks for overlaps within the list before starting any worker. Each worker rechecks the checkout, registration and active conflicts at dispatch. `--wait SECONDS` allows a bounded wait per worker for outside conflicts. Successful rows include the ID and review header. Read their full patches with `inspect ID... --format diff`. A failed row leaves siblings available for review. The batch leaves application and retries to Codex. A zero exit code and empty `issues` list report successful generation. Review `checks_to_review` and every row's `proposal_check` for failed, timed out, skipped or unavailable checks before deciding whether to integrate.
+
 ## Dispatch and progress
 
 Use `run --wait SECONDS` to wait for free capacity or non-overlapping paths. The default is immediate conflict reporting. The runner releases its locks while waiting and checks project registration again before starting. Queue time is separate from execution time. Dependent tasks still require integration of their prerequisites.
 
 `--strategy focused` limits tools to Read, Edit and Write. The default `standard` adds Grep and Glob. Give DeepSeek precise edit locations and examples for new files. Give Kimi acceptance cases and boundary conditions. Reuse existing fixtures and verify observable results. For paired documentation provide settled facts and both editable paths.
 
+Use `run --dry-run` with a normal brief to check the scope and preview up to 24 file names with line counts, projected bytes, selected model, check mode, turn limit and splitting hints. This uses a temporary snapshot and makes no model request. Include the exact example and interface files named in the brief. A directory may project many more inputs than needed.
+
 Repeat `--reference PATH[:START-END]` for numbered UTF-8 excerpts. Lines are one-based and inclusive. The full file is projected read-only unless already in scope. Apply the same privacy review to the whole file as for `--context`. Excerpts come from the prepared candidate, including inherited edits. Retries retain the strategy and file set. Supply fresh excerpts within that set for each correction.
 
-`pending --project .` shows active work, outstanding reviews, corrections, unapplied approvals and pending verification. Live counters reflect events flushed so far. Advisory signals flag eight pre-edit model calls, four consecutive pre-edit calls without tools, three failed reads, or 64 KiB of pre-edit Read output. Check paths and consider a narrower reference. These signals leave execution and approval unchanged.
+`pending --project .` shows active work, outstanding reviews, corrections, unapplied approvals and pending verification. Live counters reflect events flushed so far. Advisory signals flag eight pre-edit model calls, four consecutive pre-edit calls without tools, three failed reads, or 64 KiB of pre-edit Read output. Check paths and consider a narrower reference. Repeated identical reads between edits, failed reads outside the projection, repeated identical edits and edit failures also have counters. Three occurrences raise an advisory signal. Check the actual tool results before diagnosing a missing input.
+
+`pending --compact --path PATH` finds active and unfinished proposals whose scopes or contexts overlap a planned local write, including parent directories. Repeat the path option to check several writes. These results are advisory. Completed proposals hold no reservation. Snapshot verification still runs at application. Use `--readonly` with `status --compact` or `pending` when the state directory is read-only.
+
+`wait [ID ...] --timeout 60 --compact` waits for named workers or the active set observed on entry. Add `--any` for the first completion. Check `timed_out`, `ready` and the pending actions. A completed execution can still require review or report an error.
 
 ## Token budgets
 
@@ -61,7 +88,17 @@ Repeat `--reference PATH[:START-END]` for numbered UTF-8 excerpts. Lines are one
 | `budget_uncached` | `--budget-uncached` | 64000 |
 | `budget_output` | `--budget-output` | 32000 |
 
-The runner accumulates observed usage across the task's retries. Explicit positive limits override inherited values. It emits one JSON alert on stderr at 80% and 100% of each limit as request counters arrive. A single update may cross both. Warnings leave the call running. Check projection bytes and narrow future briefs when consumption is high. `--max-turns` controls the CLI turn limit separately.
+The runner accumulates observed usage across the task's retries. Explicit positive limits override inherited values. It emits one JSON alert on stderr at 80% and 100% of each limit as request counters arrive. A single update may cross both. The `budget_policy` configuration or `--budget-policy` flag controls the response. Retries inherit the policy unless overridden.
+
+| Policy | Streaming behavior |
+| --- | --- |
+| `stalled` (default) | At 100% of any budget, wait for a later request to confirm a persistent stall before stopping. |
+| `warn` | Emit advice and allow execution to continue. |
+| `stop` | Stop on the first observed 100% limit. Reassess an exhausted chain before retrying with an explicit new budget. |
+
+A suspected stall means eight observed requests without an edit, at least four requests with three repeated reads or read errors before editing, or three consecutive failed edits with no tool result pending. A request can report usage before its edits arrive. Stopping terminates only the current isolated execution and leaves its output ineligible for approval. Streamed counts may arrive late or in a single large increment. Final-only counters support reporting only. None of these policies guarantees an exact provider charge.
+
+Focused single-scope test, regression and documentation tasks with at most five projected files and 32 KiB use up to 12 turns. Other tasks use the configured `max_turns` (default 18). A smaller configured cap is honored. An explicit positive `--max-turns` overrides either limit. Split large fixture and lifecycle work around stable interfaces before increasing the limit. `tests`, `regressions` and `documentation` normalize to `test`, `regression` and `docs`.
 
 The CLI uses `stream-json`. When only the final result contains counters, `final_only` identifies end-of-call reporting. The runner reconciles per-request counters with the final totals and flags a `mismatch`. `missing_attempts` identifies incomplete task usage. Standard output carries the original review or result protocol. See [measurement](evaluation.md#usage-reports) for historical logs and reasoning coverage.
 
@@ -75,7 +112,30 @@ Bubblewrap gives the native CLI the selected login environment, runtime librarie
 
 ## Proposal checks
 
+`--check auto` is the default. Checks operate on changed files in the verified copy. Use `--check none` to defer them to integration. The `performed` field lists completed built-in checks. A successful syntax check only establishes syntax.
+
+| Files | Automatic action |
+| --- | --- |
+| Python | Compile source and run changed unittest modules for test assignments. |
+| C tests | Check C11 syntax. Compile and run tests with a no-argument main. Resolve unambiguous quoted header suffixes from the isolated tree. |
+| Markdown | Check simple local heading links and reciprocal README language links when both files and the language switcher are present. |
+| Other inputs | Leave verification to the host. |
+
+Test detection uses the `test` or `regression` kind, or paths all following test directory or filename conventions. The sandbox uses system tools, so imports or headers in a separate environment may be missing. Use `--check python-syntax`, `--check c-syntax`, `--check c-test` or `--check markdown` for a specific check. The C test recipe expects each selected source to build independently. Use a custom command for shared fixtures and project flags.
+
 Use `--check python-unittest` to run projected `test*.py` suites. Include the necessary tests and imports in the projection. An empty suite fails the check. For another test runner supply a JSON argument array chosen by the host, for example `--check-argv '["python3","tests/run_host.py"]'`. The command runs directly from `/work`. A host test script can invoke `cc` and execute the result. `--check-timeout SECONDS` overrides the 60 second default. Retries inherit the check and its timeout unless explicitly replaced.
+
+Use `--check-context PATH` for additional test fixtures, headers or imports that only the offline check needs. Repeat for more paths. Keep them separate from the model scope, context and references. The same file exclusions and conflict checks apply. The runner snapshots check inputs separately, mounts them read-only for verification and checks for stale inputs before applying the patch. Generated test code can read them, so keep sensitive material out.
+
+For a Python dependency available only in a virtual environment, run the skill with that environment's Python and select each trusted package directory with `--check-package NAME`. The offline check receives just those read-only directories from the interpreter's package roots. Absolute paths, links to package directories and missing modules are rejected. Native wheels may also need their adjacent `.libs` directory. Use an interpreter compatible with the system Python in the sandbox. These inputs are absent during model execution. A new check selection replaces the inherited recipe, so repeat any required inputs.
+
+```sh
+python3 "$D" run --compact --task image-size --kind test --strategy focused \
+  --scope tests/test_image.py --context src/image.py --check-context tests/fixtures/shapes.svg \
+  --check-package PIL --check-package pillow.libs <<'TASK'
+Test the image dimensions with a small synthetic input. Preserve the existing fixture cases.
+TASK
+```
 
 Only clean, verified candidates reach the check. Each check uses a disposable copy with read-only contracts, a temporary home, system tools and an isolated network namespace. The model's tool list stays restricted to file operations. The check cannot modify the retained candidate. `proposal_check` reports `passed`, `failed`, `timeout`, `unavailable` or `skipped`, duration and a bounded failure tail where available. Review the failure even when proposal generation succeeded. Codex decides whether to revise and runs the project checks after integration.
 
@@ -91,7 +151,9 @@ The private `~/.cache/codebuddy-delegation/runs/<id>/` folder contains the base 
 
 Record `review RUN_ID --review rework --verification skipped --reason correctness` for a rejected functional defect, or use `--verification failed` after a failed check. Collect related defects into one concise correction on stdin to `run --compact --retry RUN_ID`. For a small local adjustment after approval, record `--codex-fix` and its [reason](evaluation.md#delivery-quality). Reassess after two corrections. Record an abandoned draft as `--review failed`.
 
-Each correction keeps the original paths and follows [model selection](#model-selection). A clean, unapplied proposal is the starting tree for a correction. When `has_delta` is true, inspect `diff RUN_ID --delta` and refer to the cumulative patch if needed. A flagged, patchless or already applied attempt starts from a fresh worktree snapshot. Restate essential acceptance conditions in the retry brief, especially for fresh starts. A failed or unverified model response cannot be approved. A CLI process can exit zero on a turn limit, so check `issues` and actual model metadata. Use `--max-turns` only when the assignment warrants a larger budget.
+Each correction keeps the original paths and follows [model selection](#model-selection). A clean, unapplied proposal is the starting tree for a correction. When `has_delta` is true, inspect `diff RUN_ID --delta` and refer to the cumulative patch if needed. By default a flagged, patchless or already applied attempt starts from a fresh worktree snapshot. For changed inputs, use `run --retry ID --fresh` after marking rework to start from current files without carrying parent edits. Restate essential acceptance conditions in the retry brief, especially for fresh starts. A failed or unverified model response cannot be approved. A CLI process can exit zero on a turn limit, so check `issues` and actual model metadata. Use `--max-turns` only when the assignment warrants a larger budget.
+
+For an incomplete draft, inspect `diff ID` and the reported issues. Only an isolated result with `resumable: true` can supply draft edits. This requires a verified model, a final turn-limit error, reported edit targets and a valid in-scope patch with no other issues. A stopped stream, permission denial, changed inputs or altered payload cannot be resumed. If the draft is useful, mark `review ID --review rework --verification skipped --reason turn_limit` and supply the remaining work on stdin to `run --retry ID --resume-draft --compact`. This initiates a new model request under the same retry limit. The retry must make a correction. Inspect the full cumulative patch and verify the integrated result independently. The failed parent remains unapprovable.
 
 If isolation, CLI setup or login fails, fix that prerequisite or keep the task local as allowed by the user's executor choice. The runtime has no direct-worktree fallback.
 

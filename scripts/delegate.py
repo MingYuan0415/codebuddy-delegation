@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from contextlib import ExitStack, nullcontext
@@ -25,6 +26,7 @@ import sandbox
 from tokens import Budget
 from common import (
     BUDGETS,
+    BUDGET_POLICIES,
     Busy,
     MODELS,
     ancestry,
@@ -44,7 +46,7 @@ from common import (
 )
 
 
-def status(root, compact=False, at=None, kind=None):
+def status(root, compact=False, at=None, kind=None, readonly=False):
     from benchmark import workload_advice
 
     settings = config()
@@ -53,9 +55,9 @@ def status(root, compact=False, at=None, kind=None):
     model = selection["model"]
     enabled = root is not None and str(root) in settings["projects"]
     advice = workload_advice(model)
-    slots = coordination.status(root, settings["max_parallel"], compact)
+    slots = coordination.status(root, settings["max_parallel"], compact, readonly)
     if kind:
-        samples = metrics.kind_samples(root, kind)
+        samples = metrics.kind_samples(root, kind, readonly)
         slots["suggestion"] = model_schedule.suggest(kind, model, samples)
     if compact:
         return dict(
@@ -72,7 +74,7 @@ def status(root, compact=False, at=None, kind=None):
         )
     verified = [
         i
-        for i in history().values()
+        for i in history(readonly=readonly).values()
         if root
         and i.get("project") == str(root)
         and i.get("models") == [model]
@@ -91,7 +93,7 @@ def status(root, compact=False, at=None, kind=None):
         bwrap=shutil.which("bwrap"),
         mode="isolated-patch",
         routing=advice,
-        model_listed=sandbox.help_listed(cli, model) if cli and enabled else None,
+        model_listed=sandbox.help_listed(cli, model) if cli and enabled and not readonly else None,
         last_verified=last["time"] if last else None,
     )
 
@@ -193,7 +195,8 @@ def process_batch(root, args):
                         id=item["id"], review="passed", verification="pending",
                         codex_fix=False, reason=None,
                     ))
-                coordination.check_conflicts(active, item.get("scopes", []), item.get("contexts", []))
+                coordination.check_conflicts(active, item.get("scopes", []),
+                                             item.get("contexts", []) + item.get("check_contexts", []))
                 if item.get("schema") != 2:
                     raise ValueError("Expected an isolated patch")
                 active.append(item)
@@ -210,6 +213,8 @@ def process_batch(root, args):
 
 
 def assignment(settings, args, root, reference_paths):
+    if (args.resume_draft or args.fresh) and not args.retry:
+        raise ValueError("--resume-draft and --fresh require --retry")
     if args.retry:
         runs = history()
         previous = lookup(root, args.retry, runs)
@@ -251,6 +256,10 @@ def compact_output(item, response, data, check=None):
     head = dict(id=item["id"], model=item["models"][0], view=view)
     if item.get("progress", {}).get("signals"):
         head["signals"] = item["progress"]["signals"]
+    if item.get("resumed_draft"):
+        head["resumed_draft"] = True
+    if item.get("budget", {}).get("advice"):
+        head["advice"] = item["budget"]["advice"]
     if check:
         head["proposal_check"] = check
     if item.get("budget", {}).get("mode") == "final_only":
@@ -298,6 +307,8 @@ def run_result(item, folder, selection, check, response):
         "kind",
         "parent",
         "execution",
+        "max_turns",
+        "resumed_draft",
         "requested_model",
         "login_source",
         "strategy",
@@ -319,6 +330,7 @@ def run_result(item, folder, selection, check, response):
     )
     result = {key: item[key] for key in keys}
     result.update(
+        resumable=patches.resumable(item),
         selection=selection,
         paths=item["paths"][:24],
         outside=item["outside"][:24],
@@ -330,8 +342,9 @@ def run_result(item, folder, selection, check, response):
     return result
 
 
-def run(root, args):
-    instructions = sys.stdin.read().strip()
+def run(root, args, instructions=None):
+    if instructions is None:
+        instructions = sys.stdin.read().strip()
     if not instructions:
         raise ValueError("Supply the task on stdin")
     if args.wait < 0:
@@ -352,27 +365,36 @@ def dispatch_once(root, args, instructions, start):
     selections = dispatch.selectors(args.reference)
     reference_paths = sorted({name for name, _, _ in selections})
     with ExitStack() as held:
-        with project_lock(root):
+        with project_lock(root, readonly=args.dry_run):
             settings = check_enabled(root)
             if args.retry:
                 held.enter_context(coordination.chain_lock(root, args.retry))
             previous, scopes, contexts, budget = assignment(settings, args, root, reference_paths)
             spec = proposal_checks.specification(args, previous)
-            held.enter_context(
-                coordination.reserve(
-                    root, settings["max_parallel"], run_id, args.task, scopes, contexts, args.retry,
-                    reference_paths,
+            offline = spec.get("contexts", [])
+            if any(coordination.overlaps(a, b) for a in offline for b in scopes + contexts):
+                raise ValueError("Check-only inputs must be separate from the model projection")
+            if not args.dry_run:
+                held.enter_context(
+                    coordination.reserve(
+                        root, settings["max_parallel"], run_id, args.task, scopes, contexts + offline,
+                        args.retry, reference_paths,
+                    )
                 )
-            )
             queue_ms = round((time.monotonic() - start) * 1000)
             started = time.time()
-            folder = mkdir(folder_for(run_id))
-            held.enter_context(payload_lock(folder))
+            if args.dry_run:
+                folder = Path(held.enter_context(tempfile.TemporaryDirectory()))
+            else:
+                folder = mkdir(folder_for(run_id))
+                held.enter_context(payload_lock(folder))
             parent = nullcontext()
-            if previous and not previous.get("applied") and patches.applicable(previous):
+            base = None if args.fresh else previous
+            if base and not base.get("applied") and (patches.applicable(base) or args.resume_draft):
                 parent = payload_lock(folder_for(args.retry))
             with parent:
-                meta = patches.prepare(root, folder, scopes, contexts, previous)
+                meta = patches.prepare(root, folder, scopes, contexts, base, resume=args.resume_draft)
+            extra = patches.capture(root, folder / "check-inputs", [], offline) if offline else None
 
         issues = []
         selection = model_schedule.choose(settings, args.model, previous=previous)
@@ -384,27 +406,47 @@ def dispatch_once(root, args, instructions, start):
         strategy = args.strategy or (previous or {}).get("strategy", "standard")
         tools = dispatch.STRATEGIES[strategy]
         references = dispatch.excerpts(work, selections)
+        projection, limit, hints, inventory = dispatch.describe(
+            work, instructions, references, args.kind, strategy, scopes,
+            settings["max_turns"], args.max_turns,
+        )
+        settings["max_turns"] = limit
+        if args.dry_run:
+            return dict(dry_run=True, task=args.task, kind=args.kind or "other", strategy=strategy,
+                        login_source=settings["login_source"], budgets=budget.limits,
+                        model=settings["model"], scopes=scopes, contexts=contexts, projection=projection,
+                        inventory=inventory, max_turns=limit, budget_policy=budget.policy, hints=hints,
+                        check=spec["kind"], check_contexts=offline,
+                        check_packages=spec.get("packages", []))
         version, guidance = dispatch.guidance(settings["model"], args.kind, scopes, work, strategy)
+        guidance += (f" Plan for at most {limit} model calls including a final reply. "
+                     f"Projected paths and line counts (first 24): {dump(inventory)}.")
+        if args.resume_draft:
+            guidance += " Recheck the incomplete draft against the full assignment before fixing it."
         prompt = task_prompt(
             args.compact, scopes, contexts, instructions, tools, guidance, references
         )
-        inputs = [path for path in work.rglob("*") if path.is_file()]
-        projection = dict(
-            files=len(inputs),
-            bytes=sum(p.stat().st_size for p in inputs),
-            brief_bytes=len(instructions.encode()),
-            reference_bytes=len(references.encode()),
-        )
+        budget.folder = folder
+        budget.tracker.projected = set(meta["files"])
         data = sandbox.execute(
             settings, work, meta["readonly"], prompt, folder, issues, tools=tools, budget=budget
         )
         accounting = budget.finish(data.get("usage"))
         change = patches.finish(root, folder, meta, data, issues)
+        limit = f"Max turns ({settings['max_turns']}) exceeded"
+        draft = (issues == [limit] and data.get("errors") == [limit]
+                 and not data.get("denials") and bool(data.get("writes"))
+                 and bool(change.get("patch_digest")))
+        if args.resume_draft:
+            # There is no approved parent. Require review of the entire cumulative patch.
+            change.pop("delta_digest", None)
         response = sandbox.summary(data.get("result", ""), folder)
         item = dict(
             schema=2,
+            limit_draft=draft,
+            resumed_draft=args.resume_draft,
             queue_ms=queue_ms,
-            progress=progress.read(folder, reference_paths),
+            progress=progress.read(folder, reference_paths, meta["files"]),
             strategy=strategy,
             prompt_version=version,
             id=run_id,
@@ -426,6 +468,8 @@ def dispatch_once(root, args, instructions, start):
             max_turns=settings["max_turns"],
             scopes=scopes,
             contexts=contexts,
+            check_contexts=offline,
+            check_inputs_digest=patches.snapshot_digest(extra) if extra else None,
             usage=data.get("usage"),
             reasoning_tokens=data.get("reasoning_tokens"),
             usage_quality=data.get("usage_quality", "missing"),
@@ -440,7 +484,7 @@ def dispatch_once(root, args, instructions, start):
             applied=False,
             compact=args.compact,
         )
-        check = proposal_checks.check(folder, item, spec)
+        check = proposal_checks.check(folder, item, spec, extra)
         item["duration_ms"] = round((time.time() - started) * 1000)
         record(item)
         if args.compact and not issues:
@@ -460,9 +504,22 @@ def parser():
         commands.add_parser(action)
     watch = commands.add_parser("pending", help="Show active and unfinished assignments")
     watch.add_argument("--project", default=".")
+    watch.add_argument("--compact", action="store_true")
+    watch.add_argument("--path", action="append", default=[],
+                       help="Find pending snapshots affected by a planned write, repeatable")
+    wait = commands.add_parser("wait", help="Wait for current or named workers to finish")
+    wait.add_argument("--project", default=".")
+    wait.add_argument("id", nargs="*")
+    wait.add_argument("--compact", action="store_true")
+    wait.add_argument("--any", action="store_true", help="Return after one finishes")
+    wait.add_argument("--timeout", type=int, default=60, metavar="SECONDS")
     state = commands.add_parser("status")
+    for action in (watch, state):
+        action.add_argument("--readonly", action="store_true",
+                            help="Avoid lock creation and stale registration cleanup")
     state.add_argument("--project", default=".")
-    state.add_argument("--kind", choices=model_schedule.SUGGESTIONS, help="Advisory task category")
+    state.add_argument("--kind", type=dispatch.kind, choices=model_schedule.SUGGESTIONS,
+                       help="Advisory task category")
     state.add_argument(
         "--at", help="Preview model selection at YYYY-MM-DDTHH:MM (default UTC+08:00)"
     )
@@ -472,12 +529,18 @@ def parser():
     check = commands.add_parser("doctor", help="Check sandbox. --online consumes a model request")
     check.add_argument("--online", action="store_true")
     check.add_argument("--model", choices=MODELS)
+    batch = commands.add_parser("run-batch", help="Preflight and launch independent JSON assignments")
+    batch.add_argument("--dry-run", action="store_true")
+    batch.add_argument("--wait", type=int, default=0, metavar="SECONDS")
+    batch.add_argument("--model", choices=MODELS)
     start = commands.add_parser("run", help="Generate a patch in isolation, brief on stdin")
     start.add_argument("--model", choices=MODELS)
     for action in (check, start):
         action.add_argument("--login-source", choices=("dedicated", "local"),
                             help="Select the private CLI profile or read-only local login")
-    start.add_argument("--kind", choices=model_schedule.SUGGESTIONS, help="Record a task category")
+    start.add_argument("--kind", type=dispatch.kind, choices=model_schedule.SUGGESTIONS,
+                       help="Record a task category")
+    start.add_argument("--dry-run", action="store_true", help="Preview the projection and limits offline")
     start.add_argument(
         "--compact",
         action="store_true",
@@ -490,9 +553,15 @@ def parser():
     start.add_argument("--reference", action="append", default=[], metavar="PATH[:START-END]",
                        help="Include an excerpt. Projects the complete file read-only outside scope")
     start.add_argument("--max-turns", type=int)
+    start.add_argument("--budget-policy", choices=BUDGET_POLICIES,
+                       help="React to streamed limits (default stalled, warn or stop)")
     checks = start.add_mutually_exclusive_group()
-    checks.add_argument("--check", choices=["python-unittest"], help="Offline proposal test")
+    checks.add_argument("--check", choices=proposal_checks.CHECKS, help="Offline proposal check (default auto)")
     checks.add_argument("--check-argv", help="JSON argv for an offline check in /work")
+    start.add_argument("--check-package", action="append",
+                       help="Mount a named installed Python package in offline checks only, repeatable")
+    start.add_argument("--check-context", action="append",
+                       help="Copy a read-only fixture only to the offline check, repeatable")
     start.add_argument(
         "--check-timeout", type=int, help="Proposal check timeout in seconds (default 60)"
     )
@@ -507,6 +576,11 @@ def parser():
     task = start.add_mutually_exclusive_group(required=True)
     task.add_argument("--task", help="Short non-sensitive label")
     task.add_argument("--retry", help="ID of the attempt returned for rework")
+    recovery = start.add_mutually_exclusive_group()
+    recovery.add_argument("--resume-draft", action="store_true",
+                          help="Seed an isolated retry from a reviewed turn-limit draft")
+    recovery.add_argument("--fresh", action="store_true",
+                          help="Retry from a new worktree snapshot without parent edits")
     show = commands.add_parser("diff")
     show.add_argument("id")
     show.add_argument("--delta", action="store_true", help="Only changes since previous proposal")
@@ -537,12 +611,14 @@ def parser():
     )
     report = commands.add_parser("stats")
     report.add_argument("--model", choices=MODELS)
-    report.add_argument("--kind", choices=model_schedule.SUGGESTIONS)
+    report.add_argument("--kind", type=dispatch.kind, choices=model_schedule.SUGGESTIONS)
     report.add_argument("--strategy", choices=dispatch.STRATEGIES)
     report.add_argument("--group-by", help="Comma-separated model,kind,project,week,strategy,prompt")
     report.add_argument("--format", choices=["json", "markdown", "html"], default="json")
     report.add_argument("--project", help="Project root, or . for current project")
     report.add_argument("--thread", help="Limit to runs dispatched by this Codex thread")
+    report.add_argument("--readonly", action="store_true",
+                        help="Read usage without creating directories or lock files")
     report.add_argument("--days", type=int, help="Rolling days, default all")
     report.add_argument("--tasks", action="store_true")
     report.add_argument("--codex", action="store_true")
@@ -590,15 +666,21 @@ def main():
         return report.history_view(data, args.format).encode()
     root = project(Path(getattr(args, "project", ".")).resolve(), optional=cmd == "status")
     if cmd == "pending":
-        return progress.pending(root)
+        return progress.pending(root, compact=args.compact, paths=args.path, readonly=args.readonly)
+    if cmd == "wait":
+        return progress.wait(root, args)
     if cmd == "status":
-        return status(root, args.compact, args.at, args.kind)
+        return status(root, args.compact, args.at, args.kind, args.readonly)
     if cmd in ("enable", "disable"):
         with project_lock(root):
             change_enabled(root, cmd == "enable")
         return status(root)
     if cmd == "run":
         return run(root, args)
+    if cmd == "run-batch":
+        import batch
+
+        return batch.run(root, args, parser(), run)
     if cmd == "diff":
         item = lookup(root, args.id)
         folder = folder_for(args.id)

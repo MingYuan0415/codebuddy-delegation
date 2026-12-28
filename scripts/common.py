@@ -25,8 +25,10 @@ KIMI = "kimi-k3.2-flash"
 DEEPSEEK = "deepseek-v4.1-flash"
 MODELS = (KIMI, DEEPSEEK)
 BUDGETS = dict(budget_input=500000, budget_uncached=64000, budget_output=32000)
+BUDGET_POLICIES = ("stalled", "warn", "stop")
 DEFAULTS = dict(
     **BUDGETS,
+    budget_policy="stalled",
     model=KIMI,
     model_policy="schedule",
     login_source="dedicated",
@@ -90,8 +92,8 @@ def lock(path, blocking=True, *, create_parent=True):
         yield
 
 
-def project_lock(root):
-    return lock(STATE / (digest(os.fsencode(root)) + ".lock"))
+def project_lock(root, *, readonly=False):
+    return (read_lock if readonly else lock)(STATE / (digest(os.fsencode(root)) + ".lock"))
 
 
 def payload_lock(folder, blocking=True):
@@ -107,6 +109,8 @@ def config():
             raise ValueError(f"Invalid config: {key}")
     if settings["login_source"] not in ("dedicated", "local"):
         raise ValueError("Expected login_source dedicated or local")
+    if settings["budget_policy"] not in BUDGET_POLICIES:
+        raise ValueError("Expected budget_policy stalled, warn or stop")
     if settings["model_policy"] not in ("schedule", "fixed"):
         raise ValueError("Expected model_policy schedule or fixed")
     if settings["model"] not in MODELS or not isinstance(settings["projects"], list):
@@ -155,12 +159,27 @@ def check_enabled(root):
     return settings
 
 
-def history():
+@contextlib.contextmanager
+def read_lock(path):
+    """Share the writer's lock without creating files or requiring a writable home."""
+    try:
+        handle = path.open("rb")
+    except FileNotFoundError:
+        # A fresh instance may have no lock or ledger yet.
+        yield
+    else:
+        with handle:
+            fcntl.flock(handle, fcntl.LOCK_SH)
+            yield
+
+
+def history(*, readonly=False):
     result = {}
     path = STATE / "usage.jsonl"
-    with lock(STATE / "usage.lock"):
+    with (read_lock if readonly else lock)(STATE / "usage.lock"):
         if path.is_file():
             with path.open(encoding="utf8") as source:
+                before = os.fstat(source.fileno())
                 for line in source:
                     if line.strip():
                         entry = json.loads(line)
@@ -168,6 +187,12 @@ def history():
                         if "time" not in entry:
                             item.setdefault("events", []).append(entry)
                         item.update(entry)
+                if readonly:
+                    after = path.stat()
+                    if (not os.path.samestat(before, after)
+                            or before.st_mtime_ns != after.st_mtime_ns
+                            or before.st_size != after.st_size):
+                        raise ValueError("Usage ledger changed during the read. Retry stats")
     return result
 
 
