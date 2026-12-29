@@ -487,6 +487,24 @@ def historical_tables(data):
     )
     checks = tasks["checks"]
     deferred = checks["deferred"]
+    tests = checks["test_tasks"]
+    if tests["count"]:
+        yield (
+            "测试任务的末次离线检查",
+            ["测试任务", "内置测试运行通过", "部分跳过", "仅语法通过", "自定义命令通过", "内置测试运行通过占比"],
+            [[tests["count"], tests["runtime_passed"],
+              *[tests["levels"].get(k, 0) for k in ("partial", "syntax", "command")], rate(tests["rate"])]],
+        )
+    observations = checks["observations"]
+    if observations["count"]:
+        yield (
+            "全部已记录补检（含同一提案的多次检查）",
+            ["次数", "累计秒", "通过", "失败", "依赖或环境不可用", "超时"],
+            [[observations["count"], seconds(observations["duration_ms"]),
+              *[observations["statuses"].get(k, 0) for k in ("passed", "failed", "unavailable", "timeout")]]],
+        )
+        if observations["causes"]:
+            yield "补检诊断", ["原因", "次数"], sorted(observations["causes"].items())
     yield (
         "检查覆盖与补检",
         ["实际执行率", "含补检覆盖率", "暂缓次数", "已补检", "补检通过", "补检完成率"],
@@ -568,7 +586,7 @@ def historical_tables(data):
             )
         labels = {
             "model": "模型", "kind": "类型", "project": "项目", "week": "周一日期",
-            "strategy": "策略", "prompt": "提示词版本", "check": "检查方式",
+            "strategy": "策略", "prompt": "提示词版本", "check": "检查方式", "evidence": "末次检查结果",
         }
         headers = [labels[k] for k in columns]
         yield (

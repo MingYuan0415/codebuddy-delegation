@@ -101,11 +101,16 @@ class Portability(unittest.TestCase):
                               ("regression", "trigger"), ("module", "ownership"),
                               ("docs", "heading levels")):
             version, prompt = dispatch.guidance(KIMI, kind, ["new.c"], self.root, "focused")
-            self.assertEqual(version, "kimi-5")
+            self.assertEqual(version, "kimi-6")
             self.assertIn(keyword, prompt)
         version, prompt = dispatch.guidance(DEEPSEEK, "test", ["new.c"], self.root, "focused")
-        self.assertEqual(version, "deepseek-11")
+        self.assertEqual(version, "deepseek-12")
         self.assertIn("last two", prompt)
+        self.assertIn("projected paths", prompt)
+        self.assertIn("argument representation", prompt)
+        for kind, term in (("docs", "terminology"), ("mock", "capacity"), ("regression", "streams")):
+            _, prompt = dispatch.guidance(DEEPSEEK, kind, ["new.c"], self.root, "focused")
+            self.assertIn(term, prompt)
 
     def test_deepseek_advice_clears_after_progress_and_does_not_lower_limits(self):
         args = delegate.parser().parse_args(["run", "--task", "probe"])

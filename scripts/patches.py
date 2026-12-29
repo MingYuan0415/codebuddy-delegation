@@ -1,5 +1,6 @@
 """Build an allowlisted projection and reviewable patches for the host worktree."""
 
+import hashlib
 import os
 import re
 import shutil
@@ -8,6 +9,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+import check_evidence
 from common import digest, dump, folder_for, git, mkdir, project, read_json, write_json
 
 PRIVATE = {
@@ -136,24 +138,43 @@ def selected_files(root, requested):
     return sorted(found)
 
 
-def read_text_file(path):
+def regular_mode(path):
     st = path.lstat()
     if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
         raise ValueError("Expected a regular unlinked file: " + str(path.name))
     if st.st_mode & (stat.S_ISUID | stat.S_ISGID | stat.S_ISVTX):
         raise ValueError("Unsupported file mode")
+    return st.st_mode & 0o777
+
+
+class NonTextFile(ValueError):
+    """A named project input cannot be used as UTF-8 text."""
+
+
+def read_text_file(path):
+    mode = regular_mode(path)
     data = path.read_bytes()
     if b"\0" in data:
-        raise ValueError(f"Binary file outside text workflow: {path.name}")
-    data.decode("utf-8")
-    return [st.st_mode & 0o777, digest(data)], data
+        raise NonTextFile(f"Binary file outside text workflow: {path.name}")
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise NonTextFile(f"Expected UTF-8 text: {path.name}") from None
+    return [mode, digest(data)], data
 
 
-def file_info(path):
+def file_info(path, *, asset=False):
+    if asset:
+        mode = regular_mode(path)
+        checksum = hashlib.sha256()
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                checksum.update(block)
+        return [mode, checksum.hexdigest()]
     return read_text_file(path)[0]
 
 
-def tree(folder):
+def tree(folder, *, assets=()):
     if not folder.is_dir() or folder.is_symlink():
         raise ValueError("Missing isolated snapshot")
     result = {}
@@ -164,7 +185,7 @@ def tree(folder):
         for name in sorted(names):
             path = Path(current) / name
             relative = path_name(path.relative_to(folder).as_posix())
-            result[relative] = file_info(path)
+            result[relative] = file_info(path, asset=relative in assets)
     return dict(sorted(result.items()))
 
 
@@ -175,7 +196,20 @@ def repo_meta(repo):
     ]
 
 
-def capture(root, folder, scopes, contexts):
+def tracked_asset(root, name):
+    """Require an exact regular index entry in its owning Git worktree."""
+    repo = owner(root, name)
+    relative = (root / name).relative_to(repo).as_posix()
+    row = git(repo, "ls-files", "--stage", "-z", "--", ":(literal)" + relative)
+    if not row.startswith(("100644 ", "100755 ")) or not row.endswith(" 0\t" + relative + "\0"):
+        raise ValueError(f"Select one tracked, regular file for --check-asset: {name}")
+
+
+def capture(root, folder, scopes, contexts, *, assets=()):
+    if assets and (scopes or not set(assets).issubset(contexts)):
+        raise ValueError("Binary assets are limited to named offline check inputs")
+    for name in assets:
+        tracked_asset(root, name)
     before = mkdir(folder / "base")
     files = selected_files(root, scopes + contexts)
     for name in contexts:
@@ -186,12 +220,12 @@ def capture(root, folder, scopes, contexts):
     readonly = [f for f in files if not covered(f, scopes)]
     for name in files:
         source = root / name
-        info = file_info(source)
+        info = file_info(source, asset=name in assets)
         destination = before / name
         mkdir(destination.parent)
         shutil.copyfile(source, destination)
         destination.chmod(info[0])
-        if file_info(destination) != info:
+        if file_info(destination, asset=name in assets) != info:
             raise ValueError("File changed during snapshot")
     for name in scopes:
         source = root / name
@@ -205,9 +239,11 @@ def capture(root, folder, scopes, contexts):
         scopes=scopes,
         contexts=contexts,
         readonly=readonly,
-        files=tree(before),
+        files=tree(before, assets=assets),
         repositories=repo_ids,
     )
+    if assets:
+        value["assets"] = sorted(assets)
     write_json(folder / "before.json", value)
     return value
 
@@ -228,9 +264,12 @@ def check_originals(root, meta, touched):
         raise ValueError(f"Worktree changed since snapshot: {changed}")
     names = set(tracked) | set(touched)
     ignored(root, names)
+    assets = meta.get("assets", ())
+    for name in assets:
+        tracked_asset(root, name)
     for name in sorted(names):
         path = root / name
-        actual = file_info(path) if path.exists() else None
+        actual = file_info(path, asset=name in assets) if path.exists() else None
         if actual != tracked.get(name):
             raise ValueError(f"Worktree changed since snapshot: {name}")
 
@@ -415,6 +454,7 @@ def check_followup(item):
     latest = item.get("recheck_result")
     fields = dict(recheck_result=latest) if latest else {}
     if not item.get("applied") and (applicable(item) or resumable(item)):
+        fields.update(check_evidence.feedback(item, latest or original))
         if (latest or original).get("status") in ("deferred", "unavailable", "timeout", "failed"):
             fields["recheck_recommended"] = True
         if resumable(item):

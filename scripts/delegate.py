@@ -15,6 +15,7 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 
+import check_evidence
 import coordination
 import dispatch
 import metrics
@@ -269,6 +270,8 @@ def compact_output(item, response, data, check=None):
         head["advice"] = item["budget"]["advice"]
     if check:
         head["proposal_check"] = check
+    if item.get("check_mode"):
+        head.update(check_evidence.feedback(item, check))
     if item.get("budget", {}).get("mode") == "final_only":
         head["budget_mode"] = "final_only"
     if item.get("usage_quality") == "mismatch":
@@ -343,6 +346,7 @@ def run_result(item, folder, selection, check, response):
         paths=item["paths"][:24],
         outside=item["outside"][:24],
         proposal_check=check,
+        **check_evidence.feedback(item, check),
         has_delta=bool(item.get("delta_digest")),
         log=str(folder),
         **response,
@@ -429,8 +433,8 @@ def dispatch_once(root, args, instructions, start):
                 parent = payload_lock(folder_for(args.retry))
             with parent:
                 meta = patches.prepare(root, folder, scopes, contexts, base, resume=args.resume_draft)
-            extra = patches.capture(root, folder / "check-inputs", [], offline) if offline else None
-            if args.check_retry and extra and patches.snapshot_digest(extra) != previous.get("check_inputs_digest"):
+            extra = proposal_checks.capture_inputs(root, folder, spec, offline, held)
+            if args.check_retry and extra and extra.digest != previous.get("check_inputs_digest"):
                 raise ValueError("Check inputs changed before automatic correction. Reassess the task")
 
         issues = []
@@ -456,24 +460,28 @@ def dispatch_once(root, args, instructions, start):
         if automatic_example:
             name, first, last = automatic_example[0]
             projection["auto_reference"] = f"{name}:{first}-{last}"
+        if strategy == "focused" and args.kind == "docs" and not selections:
+            ranges = dispatch.doc_ranges(work, scopes, instructions)
+            if ranges:
+                projection["doc_ranges"] = ranges
+                hints.append("read_matching_sections")
         if args.dry_run:
-            if spec["kind"] == "ninja":
-                plan = spec["plan"]
-                projection["offline_target"] = dict(name=plan["target"], units=len(plan["units"]),
-                                                    inputs=len(plan["inputs"]), selector=spec["selector"],
-                                                    automatic=spec.get("automatic", False))
             if spec["kind"] == "deferred":
                 hints.append("recheck_before_apply")
             return dict(dry_run=True, task=args.task, kind=args.kind or "other", strategy=strategy,
                         login_source=settings["login_source"], budgets=budget.limits,
-                        model=settings["model"], scopes=scopes, contexts=contexts, projection=projection,
+                        model=settings["model"], scopes=scopes, contexts=contexts,
                         inventory=inventory, max_turns=limit, budget_policy=budget.policy, hints=hints,
-                        check=spec["kind"], check_contexts=offline,
                         retry_on_check_failure=args.retry_on_check_failure,
-                        check_packages=spec.get("packages", []))
+                        **proposal_checks.preview(spec, offline, projection))
         version, guidance = dispatch.guidance(settings["model"], args.kind, scopes, work, strategy)
         guidance += (f" Plan for at most {limit} model calls including a final reply. "
                      f"Projected paths and line counts (first 24): {dump(inventory)}.")
+        if projection["files"] == len(inventory):
+            guidance += " All existing files are listed. Create assigned new paths directly."
+        if projection.get("doc_ranges"):
+            guidance += (" Start with targeted reads around these matching lines (inclusive). "
+                         f"Expand locally only if needed. {dump(projection['doc_ranges'])}")
         if args.resume_draft:
             guidance += " Recheck the incomplete draft against the full assignment before fixing it."
         prompt = task_prompt(
@@ -525,7 +533,7 @@ def dispatch_once(root, args, instructions, start):
             scopes=scopes,
             contexts=contexts,
             check_contexts=offline,
-            check_inputs_digest=patches.snapshot_digest(extra) if extra else None,
+            check_inputs_digest=extra.digest if extra else None,
             usage=data.get("usage"),
             reasoning_tokens=data.get("reasoning_tokens"),
             usage_quality=data.get("usage_quality", "missing"),
@@ -543,6 +551,7 @@ def dispatch_once(root, args, instructions, start):
         check = proposal_checks.check(folder, item, spec, extra)
         item["duration_ms"] = round((time.time() - started) * 1000)
         if (args.retry_on_check_failure and check and check.get("status") == "failed"
+                and check.get("cause") in ("compile", "syntax", "assertion")
                 and check.get("location") and not issues
                 and not any(a["percent"] == 100 for a in accounting["alerts"])):
             record(item, dict(id=run_id, review="rework", verification="failed",
@@ -570,6 +579,12 @@ def check_options(start):
                        help="Mount a named installed Python package in offline checks only, repeatable")
     start.add_argument("--check-context", action="append",
                        help="Copy a read-only fixture only to the offline check, repeatable")
+    start.add_argument("--check-asset", action="append", metavar="FILE",
+                       help="Use one tracked binary fixture only in the offline check, repeatable")
+    start.add_argument("--check-source", action="append", metavar="FILE.c",
+                       help="Link a project C file into a standalone C test, repeatable")
+    start.add_argument("--check-ubsan", action="store_true",
+                       help="Run the C test or Ninja executable with undefined behavior checks")
     start.add_argument(
         "--check-timeout", type=int, help="Proposal check timeout in seconds (default 60)"
     )
@@ -639,6 +654,8 @@ def parser():
     check_options(start)
     replay = commands.add_parser("recheck", help="Check an unapplied proposal offline without another model call")
     replay.add_argument("id")
+    replay.add_argument("--dry-run", action="store_true",
+                        help="Preview offline inputs and target without running tests or recording a result")
     recording = replay.add_mutually_exclusive_group()
     recording.add_argument("--record", action="store_true", help="Append an offline check observation")
     recording.add_argument("--readonly", action="store_true", help="Skip recording even for deferred checks")
@@ -691,7 +708,7 @@ def parser():
     report.add_argument("--model", choices=MODELS)
     report.add_argument("--kind", type=dispatch.kind, choices=model_schedule.SUGGESTIONS)
     report.add_argument("--strategy", choices=dispatch.STRATEGIES)
-    report.add_argument("--group-by", help="Comma-separated model,kind,project,week,strategy,prompt,check")
+    report.add_argument("--group-by", help="Comma-separated model,kind,project,week,strategy,prompt,check,evidence")
     report.add_argument("--format", choices=["json", "markdown", "html"], default="json")
     report.add_argument("--project", help="Project root, or . for current project")
     report.add_argument("--thread", help="Limit to runs dispatched by this Codex thread")

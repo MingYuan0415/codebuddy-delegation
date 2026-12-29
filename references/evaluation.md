@@ -9,7 +9,7 @@ python3 "$D" stats --project . --days 30 --tasks --codex --group-by model,kind -
 python3 "$D" stats --project . --days 30 --codex --format html > "$HOME/.local/state/codebuddy-delegation/report.html"
 ```
 
-Run in the target checkout. Use `--readonly` to read the ledger without creating directories or lock files. `--thread current` uses `CODEX_THREAD_ID` and reports an error when the ID is missing. Omit `--project` for all projects, add `--thread ID` to select the dispatching Codex conversation, or use `--kind tool` for one category. `--days` is a rolling window. The default JSON output includes task details with `--tasks`. `--compact` omits individual records. Markdown and self-contained HTML go to stdout and default to grouping by model and kind. Keep reports private. `--group-by` accepts comma-separated `model`, `kind`, `project`, `week`, `strategy`, `prompt` and `check`. Use `--strategy focused` for a single strategy.
+Run in the target checkout. Use `--readonly` to read the ledger without creating directories or lock files. `--thread current` uses `CODEX_THREAD_ID` and reports an error when the ID is missing. Omit `--project` for all projects, add `--thread ID` to select the dispatching Codex conversation, or use `--kind tool` for one category. `--days` is a rolling window. The default JSON output includes task details with `--tasks`. `--compact` omits individual records. Markdown and self-contained HTML go to stdout and default to grouping by model and kind. Keep reports private. `--group-by` accepts comma-separated `model`, `kind`, `project`, `week`, `strategy`, `prompt`, `check` and `evidence`. Use `--strategy focused` for a single strategy.
 
 The append-only ledger at `~/.local/state/codebuddy-delegation/usage.jsonl` links attempts by parent ID. Reusing a task label starts a new chain. `--model kimi-k3.2-flash` selects requests for that model. Only matching observations contribute to its verified usage. Attempts include mismatches. A filtered fragment cannot establish a final pass. Use the full chain for scheduled retries that change model. Model groups attribute execution usage to the observed provider and count a cross-model chain once under `mixed`.
 
@@ -24,6 +24,19 @@ The append-only ledger at `~/.local/state/codebuddy-delegation/usage.jsonl` link
 `exploration.read_errors` includes all observed failed reads. `new_file_probes` counts a first missing-file response for an explicitly named absent destination. These probes are excluded from stall signals and `unprojected_read_errors`. While the local cache exists, reports can recover classifications for older attempts without rewriting the ledger. `unclassified_read_errors` counts older failed reads whose probe status remains unknown.
 
 Use `--group-by prompt,kind,check` to compare similar assignments. `check` identifies the selected recipe, including inferred Ninja targets. The group is `mixed` when a chain changes recipes. For older records the retained recipe can establish the mode if its digest matches. Missing evidence stays `unknown`.
+
+Use `--group-by kind,evidence` to see what actually ran. The `evidence` column uses the last recorded recheck of an attempt, falling back to its original result. A chain uses its last attempt. `tasks.checks.levels` counts complete chains. `tasks.checks.test_tasks` restricts the count, levels and runtime pass rate to test, regression, mock and inferred test assignments. This measures offline checks on proposals. Project verification after integration has its own outcome.
+
+| Level | Interpretation |
+| --- | --- |
+| `runtime` | A built-in C executable or Python unittest suite passed with no reported skips. Older reports can lack skip counts. |
+| `partial` | The suite passed with one or more recorded skips. Inspect the missing prerequisites. |
+| `syntax`, `markdown` | A syntax or document check passed. Review behavior and factual claims separately. |
+| `command` | A custom argument array exited successfully. Confirm which tests it executed. |
+| `unchecked`, `unknown` | No result is available or a pass lacks a recognized action. |
+| Other statuses | The latest check failed, timed out, was unavailable, was skipped or remains deferred. |
+
+`tasks.checks.observations` includes every recorded recheck in complete chains, even when later checks replace the result. Inspect `statuses`, `causes` and `duration_ms` for repeated setup failures and timeouts. The detailed chain view lists `recheck_history`. A preview or read-only recheck leaves this history unchanged. When the selection has no complete chains, compact output omits `tasks.checks`.
 
 `tasks.checks.rate` measures complete chains with an enabled initial or retry recipe. `execution_rate` counts chains with a pass, failure or timeout. `coverage_rate` also considers the latest recorded recheck of each attempt. `modes` counts attempts. `deferred` counts deferred proposals, completed rechecks and passes using the latest recorded status per proposal. Repeated observations never create additional provider attempts. `tasks.checks.statuses` includes unavailable, deferred and skipped attempts. `causes` summarizes identifiable diagnostics and `automatic_retries` counts attempts triggered by an opt-in check correction. `tasks.cost.retry_credits` counts only the additional attempts in decided chains with known retry prices. Compare `priced_retries` with `retried_chains` for coverage.
 

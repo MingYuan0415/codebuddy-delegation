@@ -47,9 +47,9 @@ Use `run-batch` for independent new assignments. Pass a JSON array on stdin. Eac
 
 | Optional row fields | Type |
 | --- | --- |
-| `context`, `reference`, `check_argv`, `check_context`, `check_package` | Arrays of strings |
+| `context`, `reference`, `check_argv`, `check_context`, `check_package`, `check_asset`, `check_source` | Arrays of strings |
 | `model`, `kind`, `strategy`, `check`, `check_ninja`, `budget_policy`, `login_source` | Strings |
-| `retry_on_check_failure` | Boolean, defaults to false |
+| `retry_on_check_failure`, `check_ubsan` | Booleans, default to false |
 | `check_timeout`, `max_turns`, `budget_input`, `budget_uncached`, `budget_output` | Positive integers |
 
 ```sh
@@ -65,6 +65,8 @@ JOBS
 
 Replace the example paths with the selected project files. Omit `--dry-run` to dispatch. The batch validates every projection and checks for overlaps within the list before starting any worker. Each worker rechecks the checkout, registration and active conflicts at dispatch. `--wait SECONDS` allows a bounded wait per worker for outside conflicts. Successful rows include the ID and review header. Read their full patches with `inspect ID... --format diff`. A failed row leaves siblings available for review. A zero exit code and empty `issues` list report successful generation. Review `checks_to_review` and every row's `proposal_check` for deferred, failed, timed out, skipped or unavailable checks before deciding whether to integrate.
 
+The batch also includes assignments marked `runtime_unconfirmed` in `checks_to_review`. This covers test tasks with limited evidence, including successful syntax checks, partial suites and custom commands. Explicit `--check none` opts out of reminders.
+
 ## Dispatch and progress
 
 Use `run --wait SECONDS` to wait for free capacity or non-overlapping paths. The default is immediate conflict reporting. The runner releases its locks while waiting and checks project registration again before starting. Queue time is separate from execution time. Dependent tasks still require integration of their prerequisites.
@@ -74,6 +76,8 @@ Use `run --wait SECONDS` to wait for free capacity or non-overlapping paths. The
 Use `run --dry-run` with a normal brief to check the scope and preview up to 24 file names with line counts, projected bytes, selected model, check mode, turn limit and splitting hints. This uses a temporary snapshot and makes no model request. Include the exact example and interface files named in the brief. A directory may project many more inputs than needed.
 
 Repeat `--reference PATH[:START-END]` for numbered UTF-8 excerpts. Lines are one-based and inclusive. The full file is projected read-only unless already in scope. Apply the same privacy review to the whole file as for `--context`. Excerpts come from the prepared candidate, including inherited edits. Retries retain the strategy and file set. Supply fresh excerpts within that set for each correction. Without an explicit reference, Kimi can receive one sibling example of the same file type from the read-only projection. It uses up to 12 lines and 768 source bytes. The preview shows `projection.auto_reference`. This never selects additional files from the checkout.
+
+For `--kind docs --strategy focused` without excerpts, the runner looks for distinctive names from the brief in explicitly scoped Markdown files of at least 16 KiB. Use identifiers such as `MAX_SIZE`, `ReadBuffer` or `parser.py`. The preview and prompt suggest one-based inclusive ranges in `projection.doc_ranges`, up to four windows of 32 lines per file for up to four files. The hints add no files or document text. Check that they cover the intended sections or provide specific references. They guide reads and leave the full file editable.
 
 `pending --project .` shows active work, outstanding reviews, corrections, unapplied approvals and pending verification. Live counters reflect events flushed so far. Advisory signals flag eight pre-edit model calls, four consecutive pre-edit calls without tools, three unexpected failed reads, or 64 KiB of pre-edit Read output. A first missing-file probe at an explicitly named new path counts separately. Repeated identical reads between edits, failed reads outside the projection, repeated identical edits and edit failures also have counters. Three occurrences raise an advisory signal. Check the actual tool results before diagnosing a missing input.
 
@@ -124,13 +128,17 @@ Bubblewrap gives the native CLI the selected login environment, runtime librarie
 | Markdown | Check simple local heading links and reciprocal README language links when both files and the language switcher are present. |
 | Other inputs | Leave verification to the host. |
 
-Test detection uses the `test`, `mock` or `regression` kind, or paths all following test directory or filename conventions. The sandbox uses system tools, so imports or headers in a separate environment may be missing. Use `--check python-syntax`, `--check c-syntax`, `--check c-test` or `--check markdown` for a specific check. The C test recipe expects each selected source to build independently. Use a custom command for shared fixtures and project flags.
+Test detection uses the `test`, `mock` or `regression` kind, or paths all following test directory or filename conventions. Explicit `docs` takes precedence over a test directory name. Use `--check python-syntax`, `--check c-syntax`, `--check c-test` or `--check markdown` for a specific check. The C test recipe expects each test source to build independently with any selected helpers.
 
-Use `--check python-unittest` to run projected `test*.py` suites. Include the necessary tests and imports in the projection. An empty suite fails the check. For another test runner supply a JSON argument array chosen by the host, for example `--check-argv '["python3","tests/run_host.py"]'`. The command runs directly from `/work`. A host test script can invoke `cc` and execute the result. `--check-timeout SECONDS` overrides the 60 second default. Retries inherit the check and its timeout unless explicitly replaced.
+Use `--check python-unittest` to run `test*.py` suites in the isolated copy. Include the necessary tests and imports. The runner stops at the first failure. Empty and fully skipped suites fail the check. A successful suite with skips reports `skipped_tests` and `check_level: partial`. For a timeout, `location` can identify the last started test in a changed file. Check the input representation, termination condition and fixture setup before increasing `--check-timeout SECONDS` from the 60 second default. Retries inherit the check and its timeout unless explicitly replaced.
 
-Use `--check-context PATH` for additional test fixtures, headers or imports that only the offline check needs. Repeat for more paths. Keep them separate from the model scope, context and references. The same file exclusions and conflict checks apply. The runner snapshots check inputs separately, mounts them read-only for verification and checks for stale inputs before applying the patch. Generated test code can read them, so keep sensitive material out.
+For another test runner supply a JSON argument array chosen by the host, for example `--check-argv '["python3","tests/run_host.py"]'`. The command runs directly from `/work`. A host test script can build a native dependency, set its path for the child process and run the tests. Check that the command executes the result and propagates failures. The runner reports a successful custom command as `check_level: command`.
 
-For a Python dependency available only in a virtual environment, run the skill with that environment's Python and select each trusted package directory with `--check-package NAME`. The offline check receives just those read-only directories from the interpreter's package roots. Absolute paths, links to package directories and missing modules are rejected. Native wheels may also need their adjacent `.libs` directory. Use an interpreter compatible with the system Python in the sandbox. These inputs are absent during model execution. A new check selection replaces the inherited recipe, so repeat any required inputs.
+Use `--check-context PATH` for text fixtures, headers or imports that only the offline check needs. Use `--check-asset FILE` for an individual binary fixture tracked by Git, including inside an initialized submodule. The check uses the working copy. Only regular files qualify. Directories, links and untracked assets are rejected. Repeat either option for additional inputs. Keep these paths separate from model scope, context and references. The usual exclusions and conflict checks apply.
+
+The runner snapshots these inputs in a temporary directory, mounts them read-only for verification and retains paths and fingerprints for stale-input checks at apply. Checks with assets omit raw failure output to avoid retaining fixture contents. Generated test code can read these inputs, so keep sensitive material out. The model projection remains text-only.
+
+For a Python dependency in a virtual environment, run the skill with that environment's Python and select each trusted package directory with `--check-package NAME`. The check mounts that directory and its adjacent `NAME.libs` directory, when present, read-only. Select other dependencies and differently named libraries explicitly. Absolute paths, links to package directories and missing modules are rejected. Use an interpreter compatible with the system Python in the sandbox. These inputs are absent during model execution. A new check selection replaces the inherited recipe, so repeat any required inputs.
 
 ```sh
 python3 "$D" run --compact --task image-size --kind test --strategy focused \
@@ -138,11 +146,21 @@ python3 "$D" run --compact --task image-size --kind test --strategy focused \
   --check-package PIL --check-package pillow.libs <<'TASK'
 Test the image dimensions with a small synthetic input. Preserve the existing fixture cases.
 TASK
+
+.venv/bin/python3 "$D" recheck "$ID" --record --check python-unittest \
+  --check-package numpy --check-package scipy --check-asset tests/fixtures/samples.bin
 ```
 
 Automatic checks require clean, verified candidates. Explicit offline rechecks can also assess verified turn-limit drafts. Each check uses a disposable copy with read-only contracts, a temporary home, system tools and an isolated network namespace. The model's tool list stays restricted to file operations. The check cannot modify the retained candidate. `proposal_check` reports `passed`, `failed`, `timeout`, `unavailable`, `deferred` or `skipped`, with duration and a bounded failure tail where available. Review the failure even when proposal generation succeeded. Codex decides whether to revise and runs the project checks after integration.
 
 ### Host C targets
+
+For a standalone test, repeat `--check-source FILE.c` for each translation unit to compile and link with the test. The option selects `c-test` under `auto`. It reuses a projected source or adds it as a read-only offline input. A file supplied only via `--check-context` is available on disk without being linked. Use `--check-ubsan` to add the compiler's undefined behavior sanitizer at compile and link time for a standalone test or Ninja target. A diagnostic stops the executable. Check for compiler and runtime support on the host.
+
+```sh
+python3 "$D" recheck "$ID" --record --check c-test --check-ubsan \
+  --check-source src/range.c --check-context include/range.h
+```
 
 For one existing C test file in scope, `auto` looks for a unique direct executable in `build`, `build/host`, `build-host`, `tests/build` and up to 32 `build/agent/host/*/none` directories. The lookup uses Ninja graph queries on the original source. It runs before dispatch. Ambiguous, missing or unsupported targets fall back to ordinary isolated C checks. Explicit check contexts and recipes bypass discovery.
 
@@ -167,14 +185,17 @@ The sandbox recompiles the selected translation units with its own `cc`, links a
 If `proposal_check` reports `unavailable`, use its `cause` and `hint` to correct the environment. With a clean unapplied proposal, `recheck ID` repeats the check offline. Pass new check options to replace the recipe. For example, when shared sources become ready, use
 
 ```sh
+python3 "$D" recheck "$ID" --dry-run --check-ninja build/host:range_test
 python3 "$D" recheck "$ID" --check-ninja build/host:range_test
 ```
 
-This command revalidates the proposal and current inputs, runs in a temporary copy and returns zero on a pass. Exit 1 reports an unsuccessful check and exit 2 a setup error. It makes no model call.
+The preview verifies the candidate and current inputs and shows `check_contexts`, packages, assets, linked sources, sanitizer selection and any `projection.offline_target`. It runs no test and records no observation. Repeat the intended options without `--dry-run` to run the check in a temporary copy. Exit 0 reports success, exit 1 an unsuccessful check and exit 2 a setup error. Neither command makes a model call.
 
 For deferred proposals, `recheck ID` defaults to automatic selection and records a separate observation. For other proposals it reuses the retained recipe and only records with `--record`. Use `--readonly` to skip recording. The observation records the recipe type, timing, status and diagnostic categories without command output. Only the latest attempt can receive a recorded result.
 
-`pending` and `wait` show the last recorded status and the initial check. `inspect` preserves `proposal_check` alongside `recheck_result`. The reminder clears after a recorded pass. `stats` distinguishes initial and later checks. A passing recheck leaves the approval and application snapshot intact. If an original check-only input has changed, `apply_blocked` reports why the old patch cannot be applied. Reassess against the current tree. Verify any additional inputs again at integration.
+`pending` and `wait` show the last recorded status and the initial check. `inspect` preserves `proposal_check` alongside `recheck_result`. A recorded pass clears `recheck_recommended`. Check `runtime_unconfirmed` separately and review the [evidence levels](evaluation.md#exploration-costs).
+
+A passing recheck leaves the approval and application snapshot intact. If an original check-only input changed, `recheck` returns the reason in `apply_blocked`. After recording, `pending`, `wait` and `inspect` show the flag at `recheck_result.apply_blocked`. Reassess against the current tree. Verify any additional inputs again at integration.
 
 For a new assignment with a settled contract, `--retry-on-check-failure` allows **one extra paid attempt**. It defaults off. Use it only when the expected behavior is already available to the worker and the test should pass. A failing regression for a pending implementation belongs in manual review.
 

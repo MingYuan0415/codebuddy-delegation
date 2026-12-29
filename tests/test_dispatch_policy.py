@@ -144,6 +144,42 @@ class Commands(unittest.TestCase):
     background = test_workflow.Workspace.background
     ready = test_workflow.Workspace.ready
 
+    def test_focused_docs_use_bounded_locations_only_for_large_matching_scopes(self):
+        names = ("README.md", "README_ZH.md")
+        args = ["run", "--task", "handbook", "--kind", "docs", "--strategy", "focused",
+                "--model", "deepseek-v4.1-flash", "--dry-run"]
+        for name in names:
+            lines = ["ordinary line " * 5 + "\n"] * 400
+            for number in (1, 46, 99, 207, 303, 380, 398):
+                lines[number - 1] = "### OUTPUT_PATH\n"
+            lines[207] = "Use LoadImage with config.ini and --write-to\n"
+            (self.repo / name).write_text("".join(lines))
+            args.extend(["--scope", name])
+        (self.repo / "small.md").write_text("See OUTPUT_PATH and config.ini.")
+        (self.repo / "extra.md").write_text((self.repo / names[0]).read_text())
+        args.extend(["--scope", "small.md", "--context", "extra.md"])
+        brief = "Update LoadImage with OUTPUT_PATH and config.ini."
+        plan = self.cmd(*args, brief=brief)
+        self.assertIn("read_matching_sections", plan["hints"])
+        windows = plan["projection"]["doc_ranges"]
+        self.assertEqual(set(windows), set(names))
+        self.assertEqual(windows[names[0]], windows[names[1]])
+        for ranges in windows.values():
+            self.assertEqual(len(ranges), 4)
+            self.assertTrue(any(a <= 208 <= b for a, b in ranges))
+            previous = 0
+            for a, b in ranges:
+                self.assertTrue(previous < a <= b <= 400)
+                self.assertLessEqual(b - a + 1, 32)
+                previous = b
+        flags = self.cmd(*args, brief="Explain --write-to.")["projection"]["doc_ranges"]
+        self.assertEqual(flags[names[0]], [[196, 227]])
+        for options, request in ((["--reference", "README.md:4-9"], brief),
+                                 (["--strategy", "standard"], brief), ([], "ordinary line"),
+                                 ([], "UnrelatedName")):
+            plan = self.cmd(*args, *options, brief=request)
+            self.assertNotIn("doc_ranges", plan["projection"])
+
     def test_resume_verified_limit_requires_review_and_a_new_edit(self):
         failed = self.run_one("stream-limit", exit=1)
         key = failed["id"]

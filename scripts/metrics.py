@@ -11,6 +11,7 @@ from pathlib import Path
 from statistics import median
 from typing import NamedTuple
 
+import check_evidence
 import progress
 import proposal_checks
 import retention
@@ -504,6 +505,7 @@ def check_rates(details):
         statuses=Counter(s for d in details for s in d["checks"] if s),
         causes=Counter(cause for d in enabled for cause in d["check_causes"]),
         automatic_retries=sum(d["check_retries"] for d in enabled),
+        **check_evidence.summary(details),
     )
 
 
@@ -574,6 +576,8 @@ def chain_cost(steps, final_pass):
 
 
 def dimension(item, key):
+    if key == "evidence":
+        return check_evidence.level(check_evidence.latest(item))
     if key == "check":
         return item.get("check_mode") or (item.get("proposal_check") or {}).get("kind") or "unknown"
     if key == "strategy":
@@ -738,6 +742,9 @@ def tasks(items, records):
                 usage=totals(steps) if all(checked_usage(s.get("usage")) for s in steps) else None,
                 checks=[s.get("proposal_check", {}).get("status") for s in steps],
                 check_modes=[dimension(s, "check") for s in steps],
+                evidence=dimension(latest, "evidence"),
+                test_task=check_evidence.test_paths(latest.get("kind"), latest.get("paths")),
+                recheck_history=[entry for s in steps for entry in check_evidence.observations(s)],
                 rechecks=[s.get("recheck_result", {}).get("status") for s in steps],
                 check_causes=[s["proposal_check"]["cause"] for s in steps
                               if s.get("proposal_check", {}).get("cause")],
@@ -772,6 +779,7 @@ def group_by(items, details, columns):
             strategy=dimension(item, "strategy"),
             prompt=dimension(item, "prompt"),
             check=dimension(item, "check"),
+            evidence=dimension(item, "evidence"),
             kind=item.get("kind", "other"),
             week=week(item["time"]),
         )
@@ -902,9 +910,9 @@ def stats(args):
     if formatted and grouping is None:
         grouping = "model,kind"
     columns = [] if grouping is None else [key.strip() for key in grouping.split(",")]
-    if (set(columns) - {"project", "kind", "model", "week", "strategy", "prompt", "check"}
-            or len(columns) != len(set(columns))):
-        raise ValueError("Use each --group-by field once: project, kind, model, week, strategy, prompt, check")
+    fields = ("project", "kind", "model", "week", "strategy", "prompt", "check", "evidence")
+    if set(columns).difference(fields) or len(columns) != len(set(columns)):
+        raise ValueError("Use each --group-by field once: " + ", ".join(fields))
     kind = getattr(args, "kind", None)
     strategy = getattr(args, "strategy", None)
     selected = args.project

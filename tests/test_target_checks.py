@@ -113,6 +113,14 @@ target = "tests/test_sum.c"''').replace(
         self.cli.write_text("#!/bin/sh\nexit 1\n")
         self.assertTrue(self.cmd("wait", key, "--compact")["pending"][0]["recheck_recommended"])
         self.assertTrue(self.cmd("inspect", key)["recheck_recommended"])
+        plan = self.cmd("recheck", key, "--dry-run", "--check-ubsan")
+        self.assertTrue(plan["dry_run"])
+        self.assertFalse(plan["recorded"])
+        self.assertNotIn("proposal_check", plan)
+        self.assertTrue(plan["check_ubsan"])
+        self.assertEqual(plan["projection"]["offline_target"]["selector"], TARGET)
+        self.assertEqual(plan["check_contexts"], ["include/api.h", "include/types.h", "src/add.c"])
+        self.assertNotIn("recheck_result", self.cmd("inspect", key))
         self.assertFalse(self.cmd("recheck", key, "--readonly")["recorded"])
         self.assertNotIn("recheck_result", self.cmd("inspect", key))
         failed = self.cmd("recheck", key, "--check", "c-test", exit=1)
@@ -153,6 +161,18 @@ target = "tests/test_sum.c"''').replace(
         self.assertEqual(fixed["proposal_check"]["status"], "passed", fixed)
         self.cmd("apply", fixed["id"], "--reviewed")
         self.assertIn("2) == 44", (self.repo / TEST).read_text())
+
+    def test_ubsan_inferred_target_compiles_and_runs_with_supported_host_warnings(self):
+        (self.build / "build.ninja").write_text(NINJA.replace("-Wall", "-Wall -Wno-variadic-macros"))
+        args = (*self.args[:-2], "--check-ubsan")
+        result = self.cmd(*args, brief="test")
+        self.assertEqual(result["check_level"], "runtime", result)
+        self.assertTrue(result["proposal_check"]["automatic"])
+        self.assertTrue(result["proposal_check"]["ubsan"])
+        self.configure(SOURCE.replace("return 0", "volatile int zero = 0; return add(1) / zero"))
+        check = self.cmd(*args, brief="test")["proposal_check"]
+        self.assertEqual(check.get("cause"), "undefined_behavior", check)
+        self.assertEqual(check["location"], dict(path=TEST, line=3))
 
     def test_forwarding_header_and_cycle_without_building_or_running_project_commands(self):
         (self.repo / "include/types.h").write_text('#pragma once\n#include "forward.h"\n')

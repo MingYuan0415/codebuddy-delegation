@@ -1,14 +1,17 @@
 """Task guidance and excerpts from the validated candidate snapshot."""
 
 import re
+from collections import Counter
 from itertools import islice
 from pathlib import Path
 
+import check_evidence
 import patches
 from common import DEEPSEEK, TOOLS, dump
 
 STRATEGIES = {"standard": TOOLS, "focused": ("Read", "Edit", "Write")}
 ALIASES = {"tests": "test", "documentation": "docs", "regressions": "regression"}
+IDENTIFIER = re.compile(r"(?:--)?[A-Za-z0-9_][A-Za-z0-9_.-]{3,}")
 
 
 def kind(value):
@@ -105,10 +108,49 @@ def example(work, scopes, contexts):
     return []
 
 
+def doc_ranges(work, scopes, brief):
+    """Point focused reads at distinctive terms, without copying long documents."""
+    terms = Counter(word.rstrip(".").lower() for word in IDENTIFIER.findall(brief)
+                    if word.startswith("--") or "_" in word or "." in word.rstrip(".")
+                    or any(c.isupper() for c in word[1:]))
+    windows = {}
+    if not terms:
+        return windows
+    for name in scopes:
+        source = work / name
+        if len(windows) == 4:
+            break
+        if source.suffix.lower() != ".md" or not source.is_file() or source.stat().st_size < 16384:
+            continue
+        lines = source.read_text(encoding="utf8").splitlines()
+        hits = {}
+        for index, line in enumerate(lines, 1):
+            words = {w.rstrip(".").lower() for w in IDENTIFIER.findall(line)}
+            words.update(w.rsplit(".", 1)[0] for w in tuple(words) if "." in w)
+            if matched := words.intersection(terms):
+                hits[index] = matched
+        counts = Counter(word for row in hits.values() for word in row)
+        # Favor a term's introduction and nearby matches across separate sections.
+        first = {}
+        for index, row in hits.items():
+            for word in row:
+                first.setdefault(word, index)
+        weights = {i: sum(terms[w] * (2 if first[w] == i else 1) / counts[w]
+                          for w in sorted(row)) for i, row in hits.items()}
+        scores = {i: sum(weights.get(j, 0) for j in range(i - 8, i + 9)) for i in hits}
+        choices = []
+        for index in sorted(scores, key=lambda i: -scores[i]):
+            if all(abs(index - other) >= 32 for other in choices):
+                choices.append(index)
+                if len(choices) == 4:
+                    break
+        if choices:
+            windows[name] = [[max(i - 12, 1), min(len(lines), i + 19)] for i in sorted(choices)]
+    return windows
+
+
 def guidance(model, kind, scopes, work, strategy):
-    test = kind in ("test", "regression", "mock") or all(
-        "tests" in Path(p).parts or Path(p).name.startswith("test_") for p in scopes
-    )
+    test = check_evidence.test_paths(kind, scopes)
     if kind == "docs":
         task = ("Patch only the specified facts in place. Preserve adjacent wording and paired "
                 "translations. Keep names, limits and behavior equivalent across languages. "
@@ -122,19 +164,28 @@ def guidance(model, kind, scopes, work, strategy):
     else:
         task = "Use the nearby pattern and implement the requested behavior."
     if model == DEEPSEEK:
-        version = "deepseek-11"
+        version = "deepseek-12"
         new = [p for p in scopes if not (work / p).exists()]
         if new:
-            task += f" Write new files {dump(new)} directly from the example."
+            task += f" New destinations {dump(new)} are absent. Write them directly from the contract."
         if len(new) < len(scopes):
             task += " Use targeted Read(offset, limit) for existing locations, then Edit."
-        task += (" Reuse excerpts. After a failed lookup, narrow it once or report the missing "
-                 "contract. Finish the smallest complete edit before exploring another path. "
+        task += (" Reuse excerpts. Read only projected paths. Files mentioned as future dependencies "
+                 "or examples may be absent. Never probe alternative directory prefixes. "
                  "Reserve the last two calls for unfinished edits and the final reply.")
-        if test:
-            task += " Implement only the assigned mocks and scenarios. Keep the fixture small."
+        if kind == "docs":
+            task += (" Preserve headings, wrapping, code fences, switches and the existing terminology. "
+                     "Match paths, flags and defaults in both languages. Report conflicting facts "
+                     "without inferring new prerequisites, ownership or build behavior.")
+        elif kind == "mock":
+            task += (" Size call logs for all attempts, including failures and re-entry. Check capacity "
+                     "before indexing and reset per-case counters independently of live resources.")
+        elif test:
+            task += (" Check the actual API argument representation and units before constructing "
+                     "vectors. Bound loops. Verify path components and subprocess output streams "
+                     "against the fixture. Use a small independent oracle.")
     else:
-        version = "kimi-5"
+        version = "kimi-6"
         new = [p for p in scopes if not (work / p).exists()]
         if new:
             task += f" New paths {dump(new)} are absent. Write them directly."

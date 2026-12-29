@@ -104,12 +104,19 @@ class Test(unittest.TestCase):
         for name in ("check_example", "other_example"):
             (modules / name).mkdir()
             (modules / name / "__init__.py").write_text("answer = 42\n")
+            libs = modules / (name + ".libs")
+            libs.mkdir()
+            (libs / "marker").write_text(name)
         self.cli.write_text(test_workflow.MOCK.replace(
             'target = "src/x.txt"', 'assert not Path("/opt/check-packages").exists()\ntarget = "src/x.txt"'
         ))
-        code = ("import check_example, importlib.util, os\n"
+        code = ("import check_example, importlib.util, os, pathlib\n"
                 "assert check_example.answer == 42\n"
                 "assert not os.access(check_example.__file__, os.W_OK)\n"
+                "root = pathlib.Path(check_example.__file__).parents[1]\n"
+                "assert (root/'check_example.libs/marker').read_text() == 'check_example'\n"
+                "assert not os.access(root/'check_example.libs/marker', os.W_OK)\n"
+                "assert not (root/'other_example.libs').exists()\n"
                 "assert importlib.util.find_spec('other_example') is None\n")
         args = [python, "-B", test_workflow.SCRIPT, "run", "--scope", "src/x.txt", "--task", "pkg",
                 "--check-argv", json.dumps(["python3", "-c", code]), "--check-package"]
@@ -121,6 +128,13 @@ class Test(unittest.TestCase):
                                 input="test", capture_output=True, text=True, check=True)
         check = json.loads(result.stdout)["proposal_check"]
         self.assertEqual(check["status"], "passed", check)
+        libs = modules / "check_example.libs"
+        libs.rename(modules / "original")
+        libs.symlink_to(modules / "original")
+        rejected = subprocess.run([*args, "check_example", "--dry-run"], cwd=self.repo, env=self.env,
+                                  input="test", capture_output=True, text=True)
+        self.assertEqual(rejected.returncode, 2)
+        self.assertIn("check_example.libs", rejected.stderr)
 
     def test_batch_reports_advisory_check_failure_separately(self):
         rows = [dict(task="check", scope=["src/x.txt"], brief="first", check_argv=["false"])]

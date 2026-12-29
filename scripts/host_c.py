@@ -15,7 +15,7 @@ import patches
 
 COMPILERS = {"cc", "gcc", "/usr/bin/cc", "/usr/bin/gcc"}
 COMPILE = {
-    "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-Wno-unused-parameter",
+    "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-Wno-unused-parameter", "-Wno-variadic-macros",
     "-UNDEBUG", "-pthread", "-g", "-fno-common", "-fno-omit-frame-pointer",
     "-ffunction-sections", "-fdata-sections",
 }

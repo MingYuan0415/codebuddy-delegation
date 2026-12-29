@@ -10,7 +10,7 @@ import coordination
 from common import check_enabled, dump
 
 ENTRY = Path(__file__).with_name("delegate.py")
-MULTIPLE = {"scope", "context", "reference", "check_package", "check_context"}
+MULTIPLE = {"scope", "context", "reference", "check_package", "check_context", "check_asset", "check_source"}
 STRINGS = {"task", "kind", "strategy", "check", "check_ninja", "model", "budget_policy", "login_source"}
 INTEGERS = {"max_turns", "check_timeout", "budget_input", "budget_uncached", "budget_output"}
 
@@ -25,9 +25,9 @@ def arguments(row):
         option = "--" + key.replace("_", "-") + "="
         if key == "brief":
             continue
-        if key == "retry_on_check_failure" and type(value) is bool:
+        if key in ("retry_on_check_failure", "check_ubsan") and type(value) is bool:
             if value:
-                result.append("--retry-on-check-failure")
+                result.append(option[:-1])
         elif key in MULTIPLE:
             if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
                 raise ValueError(f"Expected a path array for {key}")
@@ -97,6 +97,7 @@ def run(root, args, parser, dispatch):
                 future.cancel()
             raise
     errors = [result["task"] for result in results if result.get("issues")]
-    checks = [row["task"] for row in results if row.get("proposal_check", {}).get("status")
+    checks = [row["task"] for row in results if row.get("runtime_unconfirmed")
+              or row.get("proposal_check", {}).get("status")
               in ("failed", "timeout", "unavailable", "skipped", "deferred")]
     return dict(runs=results, issues=errors, checks_to_review=checks)
