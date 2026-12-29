@@ -25,6 +25,31 @@ def response(turn, name, a, c, o):
 class Attribution(unittest.TestCase):
     count = base.Metrics.count
 
+    def test_review_measures_only_unambiguous_calls_and_deduplicates_responses(self):
+        def tool(at, kind, key):
+            return base.event(at, kind, call_id=key).replace('"event_msg"', '"response_item"')
+
+        text = (base.event(1, "task_started", turn_id="work")
+                + response("work", "earlier", 100, 50, 20)
+                + tool(4, "custom_tool_call", "batch")
+                + response("work", "batch", 18, 5, 6)
+                + tool(7, "custom_tool_call_output", "batch")
+                + tool(8, "function_call", "other")
+                + response("work", "other", 9, 2, 3)
+                + tool(10, "function_call_output", "other")
+                + base.event(12, "task_complete", turn_id="work"))
+        report = self.count(text, [("apply", 5), ("review", 6), ("review", 7.5)])
+        review = report["review_responses"]
+        self.assertEqual(review, dict(events=3, matched_events=2, responses=1,
+                                      usage=dict(base.usage(18, 5, 6), uncached_input=13)))
+        self.assertEqual(report["usage"]["output_tokens"], 29)
+        ambiguous = text.replace(tool(7, "custom_tool_call_output", "batch"),
+                                 response("work", "next", 2, 0, 1) +
+                                 tool(7, "custom_tool_call_output", "batch"))
+        self.assertIsNone(self.count(ambiguous, [("review", 5)])["review_responses"]["usage"])
+        aborted = text.replace("task_complete", "turn_aborted")
+        self.assertIsNone(self.count(aborted, [("review", 5)])["review_responses"]["usage"])
+
     def test_resume_a_silent_abort(self):
         text = (base.tokens(1, 100, 20, 4) + base.event(2, "task_started", turn_id="silent")
                 + base.event(3, "turn_aborted", turn_id="silent")
@@ -97,6 +122,17 @@ class Delivery(unittest.TestCase):
         rows[0]["retention"] = None
         self.assertIsNone(metrics.delivery_cost(rows)["credits_per_100_retained_lines"])
         self.assertIsNone(metrics.delivery_cost([])["failed_credit_share"])
+
+    def test_retry_cost_excludes_the_first_call_and_keeps_unknowns_visible(self):
+        rows = []
+        for amounts in ((5, 0.35, 0.4), (2, None), (9,)):
+            steps = [dict(progress=dict(credits=c)) for c in amounts]
+            rows.append(dict(attempts=len(steps), final_pass=False,
+                             **metrics.chain_cost(steps, False)))
+        cost = metrics.delivery_cost(rows)
+        self.assertEqual(cost["retried_chains"], 2)
+        self.assertEqual(cost["priced_retries"], 1)
+        self.assertEqual(cost["retry_credits"], .75)
 
 
 class ReportCommands(unittest.TestCase):

@@ -10,6 +10,7 @@ import tempfile
 import time
 import uuid
 from contextlib import ExitStack, nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -23,6 +24,7 @@ import progress
 import proposal_checks
 import retention
 import sandbox
+from activity import Tracker
 from tokens import Budget
 from common import (
     BUDGETS,
@@ -254,6 +256,8 @@ def compact_output(item, response, data, check=None):
     """Keep all changed lines. Leave provider counters and narrative on disk."""
     view = "delta" if item.get("delta_digest") else "full"
     head = dict(id=item["id"], model=item["models"][0], view=view)
+    if item.get("check_retry"):
+        head.update(check_retry=True, parent=item["parent"])
     if item.get("progress", {}).get("signals"):
         head["signals"] = item["progress"]["signals"]
     if item.get("resumed_draft"):
@@ -309,6 +313,7 @@ def run_result(item, folder, selection, check, response):
         "execution",
         "max_turns",
         "resumed_draft",
+        "check_retry",
         "requested_model",
         "login_source",
         "strategy",
@@ -342,6 +347,22 @@ def run_result(item, folder, selection, check, response):
     return result
 
 
+@dataclass(frozen=True)
+class CheckRetry:
+    parent: str
+    cause: str
+    location: dict
+
+    def brief(self, original):
+        return (
+            f"Offline check reported a {self.cause} failure at {dump(self.location)}. "
+            "Recheck that location against the original contract and correct only the defect. "
+            "Preserve the required behavior and test coverage. If the implementation is still "
+            "missing, report the blocker instead of weakening an assertion.\n\n"
+            f"Original assignment\n{original}"
+        )
+
+
 def run(root, args, instructions=None):
     if instructions is None:
         instructions = sys.stdin.read().strip()
@@ -349,10 +370,21 @@ def run(root, args, instructions=None):
         raise ValueError("Supply the task on stdin")
     if args.wait < 0:
         raise ValueError("Expected nonnegative --wait seconds")
+    if args.retry_on_check_failure and (args.retry or args.check_argv or args.check == "none"):
+        raise ValueError("--retry-on-check-failure requires a new task with a built-in check")
     start = time.monotonic()
     while True:
         try:
-            return dispatch_once(root, args, instructions, start)
+            result = dispatch_once(root, args, instructions, start)
+            if not isinstance(result, CheckRetry):
+                return result
+            # One new execution with the original assignment, inherited check and cumulative
+            # budget. No compiler messages or output from check-only inputs go to the worker.
+            args = argparse.Namespace(**vars(args))
+            args.retry, args.retry_on_check_failure, args.check_retry = result.parent, False, True
+            args.check = args.check_ninja = None
+            instructions = result.brief(instructions)
+            start = time.monotonic()
         except Busy as exc:
             remaining = args.wait - (time.monotonic() - start)
             if exc.details["code"] not in ("capacity", "scope_conflict") or remaining <= 0:
@@ -367,13 +399,13 @@ def dispatch_once(root, args, instructions, start):
     with ExitStack() as held:
         with project_lock(root, readonly=args.dry_run):
             settings = check_enabled(root)
+            if args.retry_on_check_failure and not settings["max_rework"]:
+                raise ValueError("Automatic correction conflicts with max_rework=0")
             if args.retry:
                 held.enter_context(coordination.chain_lock(root, args.retry))
             previous, scopes, contexts, budget = assignment(settings, args, root, reference_paths)
             spec = proposal_checks.specification(args, previous)
-            offline = spec.get("contexts", [])
-            if any(coordination.overlaps(a, b) for a in offline for b in scopes + contexts):
-                raise ValueError("Check-only inputs must be separate from the model projection")
+            offline = proposal_checks.check_inputs(root, spec, scopes, contexts)
             if not args.dry_run:
                 held.enter_context(
                     coordination.reserve(
@@ -395,6 +427,8 @@ def dispatch_once(root, args, instructions, start):
             with parent:
                 meta = patches.prepare(root, folder, scopes, contexts, base, resume=args.resume_draft)
             extra = patches.capture(root, folder / "check-inputs", [], offline) if offline else None
+            if args.check_retry and extra and patches.snapshot_digest(extra) != previous.get("check_inputs_digest"):
+                raise ValueError("Check inputs changed before automatic correction. Reassess the task")
 
         issues = []
         selection = model_schedule.choose(settings, args.model, previous=previous)
@@ -412,11 +446,16 @@ def dispatch_once(root, args, instructions, start):
         )
         settings["max_turns"] = limit
         if args.dry_run:
+            if spec["kind"] == "ninja":
+                plan = spec["plan"]
+                projection["offline_target"] = dict(name=plan["target"], units=len(plan["units"]),
+                                                    inputs=len(plan["inputs"]))
             return dict(dry_run=True, task=args.task, kind=args.kind or "other", strategy=strategy,
                         login_source=settings["login_source"], budgets=budget.limits,
                         model=settings["model"], scopes=scopes, contexts=contexts, projection=projection,
                         inventory=inventory, max_turns=limit, budget_policy=budget.policy, hints=hints,
                         check=spec["kind"], check_contexts=offline,
+                        retry_on_check_failure=args.retry_on_check_failure,
                         check_packages=spec.get("packages", []))
         version, guidance = dispatch.guidance(settings["model"], args.kind, scopes, work, strategy)
         guidance += (f" Plan for at most {limit} model calls including a final reply. "
@@ -427,7 +466,8 @@ def dispatch_once(root, args, instructions, start):
             args.compact, scopes, contexts, instructions, tools, guidance, references
         )
         budget.folder = folder
-        budget.tracker.projected = set(meta["files"])
+        projected = patches.tree(folder / "previous") if (folder / "previous").is_dir() else meta["files"]
+        budget.tracker = Tracker(projected, scopes)
         data = sandbox.execute(
             settings, work, meta["readonly"], prompt, folder, issues, tools=tools, budget=budget
         )
@@ -437,7 +477,7 @@ def dispatch_once(root, args, instructions, start):
         draft = (issues == [limit] and data.get("errors") == [limit]
                  and not data.get("denials") and bool(data.get("writes"))
                  and bool(change.get("patch_digest")))
-        if args.resume_draft:
+        if args.resume_draft or args.check_retry:
             # There is no approved parent. Require review of the entire cumulative patch.
             change.pop("delta_digest", None)
         response = sandbox.summary(data.get("result", ""), folder)
@@ -445,8 +485,9 @@ def dispatch_once(root, args, instructions, start):
             schema=2,
             limit_draft=draft,
             resumed_draft=args.resume_draft,
+            check_retry=args.check_retry,
             queue_ms=queue_ms,
-            progress=progress.read(folder, reference_paths, meta["files"]),
+            progress=progress.read(folder, reference_paths, projected, scopes),
             strategy=strategy,
             prompt_version=version,
             id=run_id,
@@ -486,15 +527,37 @@ def dispatch_once(root, args, instructions, start):
         )
         check = proposal_checks.check(folder, item, spec, extra)
         item["duration_ms"] = round((time.time() - started) * 1000)
-        record(item)
-        if args.compact and not issues:
-            delta = bool(item.get("delta_digest"))
-            result = compact_output(item, response, patches.verified(item, delta)[2], check)
+        if (args.retry_on_check_failure and check and check.get("status") == "failed"
+                and check.get("location") and not issues
+                and not any(a["percent"] == 100 for a in accounting["alerts"])):
+            record(item, dict(id=run_id, review="rework", verification="failed",
+                              reasons=["test"], **activity("check_rework")))
+            result = CheckRetry(run_id, check["cause"], check["location"])
         else:
-            result = run_result(item, folder, selection, check, response)
+            record(item)
+            if args.compact and not issues:
+                delta = bool(item.get("delta_digest"))
+                result = compact_output(item, response, patches.verified(item, delta)[2], check)
+            else:
+                result = run_result(item, folder, selection, check, response)
     metrics.index_legacy(history().values())
     expire_logs()
     return result
+
+
+def check_options(start):
+    checks = start.add_mutually_exclusive_group()
+    checks.add_argument("--check", choices=proposal_checks.CHECKS, help="Offline proposal check (default auto)")
+    checks.add_argument("--check-argv", help="JSON argv for an offline check in /work")
+    checks.add_argument("--check-ninja", metavar="BUILD_DIR:TARGET",
+                        help="Rebuild a previously built host C test from Ninja dependency metadata")
+    start.add_argument("--check-package", action="append",
+                       help="Mount a named installed Python package in offline checks only, repeatable")
+    start.add_argument("--check-context", action="append",
+                       help="Copy a read-only fixture only to the offline check, repeatable")
+    start.add_argument(
+        "--check-timeout", type=int, help="Proposal check timeout in seconds (default 60)"
+    )
 
 
 def parser():
@@ -534,6 +597,9 @@ def parser():
     batch.add_argument("--wait", type=int, default=0, metavar="SECONDS")
     batch.add_argument("--model", choices=MODELS)
     start = commands.add_parser("run", help="Generate a patch in isolation, brief on stdin")
+    start.set_defaults(check_retry=False)
+    start.add_argument("--retry-on-check-failure", action="store_true",
+                       help="Allow one extra worker call for a located built-in assertion or compile error")
     start.add_argument("--model", choices=MODELS)
     for action in (check, start):
         action.add_argument("--login-source", choices=("dedicated", "local"),
@@ -555,16 +621,10 @@ def parser():
     start.add_argument("--max-turns", type=int)
     start.add_argument("--budget-policy", choices=BUDGET_POLICIES,
                        help="React to streamed limits (default stalled, warn or stop)")
-    checks = start.add_mutually_exclusive_group()
-    checks.add_argument("--check", choices=proposal_checks.CHECKS, help="Offline proposal check (default auto)")
-    checks.add_argument("--check-argv", help="JSON argv for an offline check in /work")
-    start.add_argument("--check-package", action="append",
-                       help="Mount a named installed Python package in offline checks only, repeatable")
-    start.add_argument("--check-context", action="append",
-                       help="Copy a read-only fixture only to the offline check, repeatable")
-    start.add_argument(
-        "--check-timeout", type=int, help="Proposal check timeout in seconds (default 60)"
-    )
+    check_options(start)
+    replay = commands.add_parser("recheck", help="Check an unapplied proposal offline without another model call")
+    replay.add_argument("id")
+    check_options(replay)
     for name, default in BUDGETS.items():
         start.add_argument(
             "--" + name.replace("_", "-"),
@@ -675,6 +735,8 @@ def main():
         with project_lock(root):
             change_enabled(root, cmd == "enable")
         return status(root)
+    if cmd == "recheck":
+        return proposal_checks.recheck(root, args)
     if cmd == "run":
         return run(root, args)
     if cmd == "run-batch":
@@ -698,7 +760,7 @@ if __name__ == "__main__":
             sys.stdout.buffer.write(result)
         elif result is not None:
             print(dump(result))
-            sys.exit(1 if result.get("issues") else 0)
+            sys.exit(1 if result.get("issues") or result.get("recheck_failed") else 0)
     except Busy as error:
         print(dump(dict(error=str(error), **error.details)), file=sys.stderr)
         sys.exit(2)

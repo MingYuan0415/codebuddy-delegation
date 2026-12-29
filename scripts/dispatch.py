@@ -103,11 +103,18 @@ def guidance(model, kind, scopes, work, strategy):
         if test:
             task += " Implement only the assigned mocks and scenarios. Keep the fixture small."
     else:
-        version = "kimi-3"
-        task += " Check the acceptance list, boundaries, failure paths and callers."
+        version = "kimi-4"
+        new = [p for p in scopes if not (work / p).exists()]
+        if new:
+            task += f" New paths {dump(new)} are absent. Write them directly."
         if test:
-            task += (" Use justified tolerances for rounding or antialiasing. "
-                     "Check cleanup on failure and avoid order-dependent assertions.")
+            task += (" Use the smallest fixture that fits the assigned cases. Derive expected "
+                     "values independently. For ranges, calculate the last valid and first "
+                     "invalid examples in the same units. For state changes, check preconditions, "
+                     "failure and repeated cleanup. Inject faults only on the intended operation. "
+                     "Wait for observable events instead of guessing a delay.")
+        elif kind != "docs":
+            task += " Check the acceptance list, boundaries, failure paths and callers."
     if strategy == "focused":
         task += " Use supplied locations and examples. Identify missing facts precisely."
     else:

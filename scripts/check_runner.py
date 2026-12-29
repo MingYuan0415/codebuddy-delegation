@@ -109,8 +109,26 @@ def c_check(file, includes, mode):
     return "c-syntax"
 
 
+def target_test(recipe):
+    """Recompile every translation unit from the isolated candidate and fixtures."""
+    with tempfile.TemporaryDirectory() as directory:
+        objects = []
+        for index, unit in enumerate(recipe["units"]):
+            obj = f"{directory}/{index}.o"
+            subprocess.run(["cc", *unit["flags"], "-c", "/work/" + unit["source"], "-o", obj],
+                           check=True)
+            objects.append(obj)
+        exe = directory + "/test"
+        subprocess.run(["cc", *objects, *recipe["link"], "-o", exe], check=True)
+        subprocess.run([exe], check=True)
+
+
 def main():
     mode, names = sys.argv[1], json.loads(sys.argv[2])
+    if mode == "ninja":
+        target_test(names)
+        print('proposal-check ["c-test"]')
+        return
     paths = [Path.cwd() / name for name in names]
     if mode == "python-unittest":
         paths = sorted(Path.cwd().rglob("test*.py"))

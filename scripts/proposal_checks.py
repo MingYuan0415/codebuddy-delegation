@@ -7,11 +7,15 @@ import subprocess
 import sysconfig
 import tempfile
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
+import coordination
+import host_c
 import patches
 import sandbox
-from common import digest, dump, folder_for, read_json, write_json
+from common import (digest, dump, folder_for, history, lookup, payload_lock, project_lock,
+                    read_json, write_json)
 
 CHECKS = ("auto", "none", "python-unittest", "python-syntax", "c-syntax", "c-test", "markdown")
 RUNNER = Path(__file__).with_name("check_runner.py")
@@ -44,6 +48,13 @@ def selected(spec, folder, item):
         return spec
     if mode == "none":
         return None
+    if mode == "ninja":
+        plan = spec["plan"]
+        if not set(item["paths"]).intersection(plan["inputs"]):
+            raise ValueError("The selected target does not cover a changed input")
+        payload = dict(units=plan["units"], link=plan["link"])
+        return dict(spec, builtin=True, argv=["/usr/bin/python3", "-I", "-B", "-c",
+                                            RUNNER.read_text(), mode, dump(payload)])
     tests = item["kind"] in ("test", "regression") or all(
         "tests" in Path(p).parts or Path(p).name.startswith("test_") or Path(p).stem.endswith("_test")
         for p in item["paths"]
@@ -66,6 +77,8 @@ def selected(spec, folder, item):
 def specification(args, previous):
     if args.check:
         spec = dict(kind=args.check)
+    elif args.check_ninja is not None:
+        spec = dict(kind="ninja", selector=args.check_ninja)
     elif args.check_argv is not None:
         argv = json.loads(args.check_argv)
         if (
@@ -94,6 +107,56 @@ def specification(args, previous):
         package_mounts(spec["packages"])
     spec["timeout"] = args.check_timeout or spec.get("timeout", 60)
     return spec
+
+
+def check_inputs(root, spec, scopes, contexts):
+    """Reserve only dependencies outside the model projection for a target check."""
+    offline = list(spec.get("contexts", []))
+    if any(coordination.overlaps(a, b) for a in offline for b in scopes + contexts):
+        raise ValueError("Check-only inputs must be separate from the model projection")
+    if spec["kind"] == "ninja":
+        plan = host_c.plan(root, spec["selector"])
+        if "plan" in spec and plan != spec["plan"]:
+            raise ValueError("Ninja recipe changed. Select the intended target again")
+        if not any(patches.covered(path, scopes) for path in plan["inputs"]):
+            raise ValueError("Select a Ninja target that uses the assigned scope")
+        spec["plan"] = plan
+        offline.extend(path for path in plan["inputs"]
+                       if not patches.covered(path, scopes + contexts + offline))
+    return sorted(offline)
+
+
+def recheck(root, args):
+    """Test a verified proposal with current fixtures without changing the retained evidence."""
+    with ExitStack() as held:
+        trial = Path(held.enter_context(tempfile.TemporaryDirectory()))
+        with project_lock(root, readonly=True):
+            item = lookup(root, args.id, history(readonly=True))
+            if item.get("applied") or not patches.applicable(item):
+                raise ValueError("Expected an unapplied clean proposal")
+            held.enter_context(payload_lock(folder_for(args.id)))
+            folder, meta, _ = patches.verified(item)
+            patches.check_originals(root, meta, item["paths"])
+            spec = specification(args, item)
+            offline = check_inputs(root, spec, item["scopes"], item["contexts"])
+            coordination.check_conflicts(coordination.active(root, readonly=True), [],
+                                         item["scopes"] + item["contexts"] + offline)
+            extra = patches.capture(root, trial / "check-inputs", [], offline) if offline else None
+        shutil.copytree(folder / "work", trial / "work")
+        result = check(trial, item, spec, extra)
+        if not result:
+            raise ValueError("No matching check. Supply an explicit recipe")
+        patches.check_originals(root, meta, item["paths"])
+        if extra:
+            patches.check_originals(root, extra, [])
+        outcome = dict(id=args.id, recorded=False, proposal_check=result,
+                       recheck_failed=result["status"] != "passed")
+        if item.get("check_contexts"):
+            try:
+                patches.check_inputs(root, folder, meta, item)
+            except (OSError, ValueError) as error:
+                outcome["apply_blocked"] = str(error)
+        return outcome
 
 
 def run_check(folder, meta, spec, expected, extra=None):
@@ -134,15 +197,45 @@ def run_check(folder, meta, spec, expected, extra=None):
             return "passed", ""
         output.seek(max(0, output.tell() - 2048))
         tail = output.read().decode("utf-8", errors="replace").strip()
-        unavailable = tail.startswith("bwrap:") or (
-            spec["kind"] == "auto" and (
-                "ModuleNotFoundError:" in tail or "No such file or directory" in tail
-                or "ImportError: cannot import name" in tail
-                or "undefined reference to" in tail
-            )
-        )
+        unavailable = tail.startswith("bwrap:") or (spec.get("builtin") and (
+            "ModuleNotFoundError:" in tail or "No such file or directory" in tail
+            or "ImportError: cannot import name" in tail or "undefined reference to" in tail
+        ))
         status = "unavailable" if unavailable else "failed"
-        return status, tail[-600:] or f"Exit {process.returncode}"
+        return status, tail or f"Exit {process.returncode}"
+
+
+def diagnosis(status, text, paths):
+    """Expose a fixed category and optional changed-file location, never arbitrary output."""
+    if status == "unavailable":
+        if "fatal error:" in text and "No such file or directory" in text:
+            return dict(cause="missing_header", hint="check_ninja_or_check_context")
+        if "undefined reference to" in text:
+            return dict(cause="missing_symbol", hint="check_ninja_or_check_argv")
+        if "ModuleNotFoundError:" in text or "ImportError:" in text:
+            return dict(cause="missing_import", hint="check_context_or_check_package")
+        return dict(cause="environment")
+    if status != "failed":
+        return {}
+    # A caller or "included from" line can mention the candidate even when
+    # the failure belongs to a separate test fixture. Use the actual error site.
+    if "AssertionError" in text or "SyntaxError:" in text or "IndentationError:" in text:
+        cause = "assertion" if "AssertionError" in text else "syntax"
+        frames = re.findall(r'File "(/work/[^"\n]+)", line (\d{1,7})\b', text)
+        location = frames[-1] if frames else None
+    else:
+        match = re.search(r'/work/([^\n]+?):(\d{1,7}):\d+: (?:fatal )?error:', text)
+        cause = "compile"
+        if not match:
+            match = re.search(r'/work/([^\n]+?):(\d{1,7}): [^\n]*Assertion [^\n]*failed\.', text)
+            cause = "assertion"
+        if not match:
+            return dict(cause="other")
+        location = "/work/" + match[1], match[2]
+    result = dict(cause=cause)
+    if location and location[0].removeprefix("/work/") in paths:
+        result["location"] = dict(path=location[0].removeprefix("/work/"), line=int(location[1]))
+    return result
 
 
 def check(folder, item, spec, extra=None):
@@ -168,6 +261,11 @@ def check(folder, item, spec, extra=None):
     result = dict(
         kind=spec["kind"], status=status, duration_ms=round((time.monotonic() - started) * 1000)
     )
+    if spec["kind"] == "ninja":
+        plan = spec["plan"]
+        result.update(target=plan["target"], units=len(plan["units"]), inputs=len(plan["inputs"]))
+    if spec["kind"] != "argv":
+        result.update(diagnosis(status, summary, item["paths"]))
     if summary and status == "passed":
         try:
             checks = json.loads(summary)
@@ -178,6 +276,6 @@ def check(folder, item, spec, extra=None):
         summary = ""
     item["proposal_check"] = result
     if summary:
-        result = dict(result, summary=summary)
+        result = dict(result, summary=summary[-600:])
         write_json(folder / "check-result.json", result)
     return result

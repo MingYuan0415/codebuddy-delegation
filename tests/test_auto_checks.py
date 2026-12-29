@@ -152,3 +152,95 @@ class Test(unittest.TestCase):
         self.assertTrue(result["runs"][1]["issues"])
         self.assertEqual(self.src.read_text(), "prior\n")
         self.assertEqual(len(self.cmd("pending", "--compact")["pending"]), 2)
+
+
+class CheckRecovery(unittest.TestCase):
+    setUp = test_workflow.Workspace.setUp
+    cmd = test_workflow.Workspace.cmd
+    args = ("run", "--task", "bound", "--scope", "tests/test_range.py", "--kind", "test",
+            "--strategy", "focused", "--model", "kimi-k3.2-flash")
+    recover = "--retry-on-check-failure"
+
+    def worker(self, initial=None, retry=None):
+        initial = initial or (
+            "import unittest\nclass Test(unittest.TestCase):\n"
+            " def test_bound(self): self.assertEqual(4+4, 9, 'KEEP_LOCAL')\n"
+        )
+        retry = retry or initial.replace("4+4, 9", "4+4, 8")
+        self.cli.write_text(test_workflow.MOCK.replace(
+            'brief = sys.stdin.read().strip().splitlines()[-1]', '''
+prompt = sys.stdin.read()
+brief = prompt.strip().splitlines()[-1]
+repair = "Offline check reported" in prompt
+if repair:
+    assert "KEEP_LOCAL" not in prompt
+    assert "tests/test_range.py" in prompt
+    assert Path("tests/test_range.py").exists()
+    assert "Original assignment" in prompt
+''').replace('target = "src/x.txt"', 'target = "tests/test_range.py"').replace(
+            '"correct\\n" if brief=="fix" else "first\\n"', f"{retry!r} if repair else {initial!r}"))
+
+    def test_opt_in_retry_preserves_full_review_budget_and_attribution(self):
+        self.worker()
+        plan = self.cmd(*self.args, self.recover, "--dry-run", brief="range check")
+        self.assertTrue(plan["retry_on_check_failure"])
+        self.assertEqual(self.cmd("stats")["attempts"], 0)
+        response = self.cmd(*self.args, self.recover, "--compact", brief="range check", raw=True)
+        head, diff = response.split("\n", 1)
+        header = json.loads(head)
+        self.assertTrue(header["check_retry"])
+        self.assertEqual(header["view"], "full")
+        self.assertEqual(header["proposal_check"]["status"], "passed")
+        self.assertIn("+import unittest", diff)
+        self.assertIn("4+4, 8", diff)
+        self.assertFalse((self.repo / "tests/test_range.py").exists())
+        parent, child = header["parent"], header["id"]
+        self.cmd("apply", parent, "--reviewed", exit=2)
+        self.cmd("diff", child, "--delta", exit=2)
+        self.assertEqual([r["id"] for r in self.cmd("pending")["pending"]], [child])
+        self.cmd("apply", child, "--reviewed")
+        self.cmd("review", child, "--review", "passed", "--verification", "passed")
+        result = self.cmd("stats", "--tasks")
+        self.assertEqual(result["attempts"], 2)
+        self.assertEqual(result["tasks"]["count"], 1)
+        self.assertEqual(result["tasks"]["first_pass"], 0)
+        self.assertEqual(result["tasks"]["final_pass"], 1)
+        self.assertEqual(result["tasks"]["checks"]["statuses"], {"failed": 1, "passed": 1})
+        self.assertEqual(result["tasks"]["checks"]["causes"], {"assertion": 1})
+        self.assertEqual(result["tasks"]["checks"]["automatic_retries"], 1)
+        self.assertEqual(result["runs_detail"][-1]["budget"]["totals"]["input"], 200)
+        self.assertNotIn("KEEP_LOCAL", (self.store / "state/usage.jsonl").read_text())
+
+    def test_never_repeats_after_a_second_failure(self):
+        self.worker(retry="this is invalid syntax!\n")
+        rows = [dict(task="bound", scope=["tests/test_range.py"], kind="test",
+                     retry_on_check_failure=True, brief="range check")]
+        result = self.cmd("run-batch", brief=json.dumps(rows))
+        self.assertEqual(result["checks_to_review"], ["bound"])
+        self.assertTrue(result["runs"][0]["check_retry"])
+        self.assertEqual(result["runs"][0]["proposal_check"]["cause"], "syntax")
+        self.assertEqual(self.cmd("stats")["attempts"], 2)
+
+    def test_no_spend_on_missing_dependencies_budget_limits_or_default(self):
+        self.worker("import unittest, absent_package_12345\n")
+        missing = self.cmd(*self.args, self.recover, brief="range check")
+        self.assertEqual(missing["proposal_check"]["cause"], "missing_import")
+        self.worker()
+        for options in ((), (self.recover, "--budget-output", "20")):
+            run = self.cmd(*self.args, *options, brief="range check")
+            self.assertFalse(run["check_retry"])
+            self.assertEqual(run["proposal_check"]["status"], "failed")
+        self.cmd(*self.args, self.recover, "--check-argv", '["false"]', brief="range", exit=2)
+        self.cmd(*self.args, self.recover, "--check", "none", brief="range", exit=2)
+        self.assertEqual(self.cmd("stats")["attempts"], 3)
+
+    def test_no_retry_for_an_assertion_in_a_check_only_input(self):
+        self.worker("value = 5\n")
+        (self.repo / "test_fixture.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n"
+            " def test_failure(self): self.assertEqual(1, 2)\n")
+        item = self.cmd(*self.args, self.recover, "--check", "python-unittest",
+                        "--check-context", "test_fixture.py", brief="range check")
+        self.assertEqual(item["proposal_check"]["cause"], "assertion")
+        self.assertNotIn("location", item["proposal_check"])
+        self.assertEqual(self.cmd("stats")["attempts"], 1)

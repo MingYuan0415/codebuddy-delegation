@@ -12,6 +12,7 @@ from statistics import median
 from typing import NamedTuple
 
 import progress
+import proposal_checks
 import retention
 from common import (
     MODELS,
@@ -53,10 +54,21 @@ def codex_usage(data):
 
 def metadata(item):
     if "paths" in item and "usage_quality" in item:
-        if "progress" not in item:
-            # Old runs can supply numeric observations until their snapshots expire.
-            return dict(item, progress=progress.read(folder_for(item["id"])))
-        return item
+        # Old runs can supply numeric observations until their snapshots expire.
+        folder = folder_for(item["id"])
+        observed = item["progress"] if "progress" in item else progress.read(folder)
+        result = dict(item, progress=progress.classify_legacy(folder, observed, item.get("scopes")))
+        check = item.get("proposal_check") or {}
+        if (check.get("status") in ("failed", "unavailable") and "cause" not in check
+                and check.get("kind") != "argv"):
+            try:
+                local = read_json(folder / "check-result.json")
+                if local["status"] == check["status"] and isinstance(local["summary"], str):
+                    category = proposal_checks.diagnosis(check["status"], local["summary"], [])
+                    result["proposal_check"] = dict(check, **category)
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+        return result
     folder = folder_for(item["id"])
     cached = STATE / "legacy" / (item["id"] + ".json")
     result = dict(item)
@@ -131,6 +143,24 @@ class Turn(NamedTuple):
     end: float
     usage: dict
     aborted: bool
+    tools: tuple = ()
+
+
+def tool_timing(active, event):
+    """Keep only metadata for calls enclosing one observed model response."""
+    payload = event["payload"]
+    kind = payload.get("type")
+    key = payload.get("call_id")
+    if not key or not event.get("timestamp"):
+        return
+    stamp = datetime.fromisoformat(event["timestamp"].replace("Z", "+00:00")).timestamp()
+    if kind in ("custom_tool_call", "function_call"):
+        active["open_tools"][key] = (stamp, set())
+    elif kind in ("custom_tool_call_output", "function_call_output"):
+        opened = active["open_tools"].pop(key, None)
+        if opened and len(opened[1]) == 1:
+            response = next(iter(opened[1]))
+            active["tools"].append((opened[0], stamp, response, active["responses"][response]))
 
 
 def turns(path):
@@ -141,9 +171,13 @@ def turns(path):
     gap = False
     with path.open(encoding="utf8") as f:
         for raw in f:
-            if '"event_msg"' not in raw and '"token_usage_record"' not in raw:
+            if not any(tag in raw for tag in ('"event_msg"', '"token_usage_record"',
+                                             '"custom_tool_call', '"function_call')):
                 continue
             event = json.loads(raw)
+            if active and event.get("type") == "response_item":
+                tool_timing(active, event)
+                continue
             if event.get("type") == "token_usage_record":
                 p = event["payload"]
                 if active and active["id"] == p.get("turn_id"):
@@ -153,6 +187,9 @@ def turns(path):
                         active["invalid"] = True
                     elif active["responses"].setdefault(key, usage) != usage:
                         active["invalid"] = True
+                    else:
+                        for _, responses in active["open_tools"].values():
+                            responses.add(key)
                 continue
             if event.get("type") != "event_msg":
                 continue
@@ -169,6 +206,8 @@ def turns(path):
                     invalid=active is not None,
                     gap=gap,
                     responses={},
+                    open_tools={},
+                    tools=[],
                     count=0,
                 )
             elif kind == "token_count":
@@ -190,7 +229,8 @@ def turns(path):
                 if active["id"] and p.get("turn_id") == active["id"] and not active["invalid"]:
                     usage = turn_usage(active, last)
                     if usage is not None:
-                        yield Turn(active["id"], active["start"], stamp, usage, kind == "turn_aborted")
+                        yield Turn(active["id"], active["start"], stamp, usage,
+                                   kind == "turn_aborted", tuple(active["tools"]))
                 gap = not active["count"] or last is None
                 active = None
 
@@ -267,16 +307,27 @@ def codex_totals(items, selected_thread=None):
     partial = set()
     completed = set()
     missing_events = 0
+    review_calls = {}
+    review_events = matched_events = 0
     for thread, activities in by_thread.items():
         records = thread_turns(thread)
         for item, action, start, end in activities:
             run_id = item["id"]
             explicit = item.get("turn_id") if action == "run" else None
             found, covered = matching_turns(records, start, end, explicit)
+            if action in ("apply", "review"):
+                review_events += 1
+                hits = {(thread, turn.key, response): counts
+                        for turn in found if not turn.aborted
+                        for left, right, response, counts in turn.tools if left <= start <= right}
+                if len(hits) == 1:
+                    matched_events += 1
+                    review_calls.update(hits)
             if not covered:
                 unknown.add(run_id)
                 missing_events += 1
-            for key, _, _, usage, aborted in found:
+            for turn in found:
+                key, usage, aborted = turn.key, turn.usage, turn.aborted
                 entry = matched.setdefault(
                     (thread, key),
                     dict(
@@ -294,6 +345,9 @@ def codex_totals(items, selected_thread=None):
         entry["shared"] = len(entry["runs"]) > 1
         (observed if entry["partial"] else totals).update(entry["usage"])
     partial_count = sum(e["partial"] for e in matched.values())
+    review_usage = Counter()
+    for usage in review_calls.values():
+        review_usage.update(usage)
     return dict(
         complete=not unknown and not partial,
         matched_turns=len(matched) - partial_count,
@@ -309,6 +363,8 @@ def codex_totals(items, selected_thread=None):
         turns=list(matched.values()),
         quota=None,
         unit="whole completed turn, counted once",
+        review_responses=dict(events=review_events, matched_events=matched_events,
+                              responses=len(review_calls), usage=dict(review_usage) or None),
     )
 
 
@@ -383,6 +439,8 @@ def check_rates(details):
         first=result(first),
         retry=result(retry),
         statuses=Counter(s for d in enabled for s in d["checks"] if s),
+        causes=Counter(cause for d in enabled for cause in d["check_causes"]),
+        automatic_retries=sum(d["check_retries"] for d in enabled),
     )
 
 
@@ -448,6 +506,7 @@ def chain_cost(steps, final_pass):
         brief_bytes=sum(briefs) if all(number(v) for v in briefs) else None,
         retained_bytes=latest.get("retained_bytes") if final_pass else None,
         credits=round(sum(credits), 6) if all(progress.amount(v) for v in credits) else None,
+        retry_credits=round(sum(credits[1:]), 6) if all(progress.amount(v) for v in credits[1:]) else None,
     )
 
 
@@ -493,8 +552,13 @@ def delivery_cost(decided):
     samples = [(d["retention"] or {}).get("latest") for d in priced if d["final_pass"]]
     retained = [s["retained_additions"] for s in samples if s]
     complete = len(retained) == len(samples)
+    retries = [d for d in decided if d.get("attempts", 1) > 1]
+    retry_costs = [d["retry_credits"] for d in retries if d.get("retry_credits") is not None]
     return dict(
         credits=credits,
+        retried_chains=len(retries),
+        priced_retries=len(retry_costs),
+        retry_credits=round(sum(retry_costs), 6) if retry_costs else None,
         failed_credits=wasted,
         failed_credit_share=ratio(wasted, credits),
         retained_line_samples=len(retained),
@@ -601,6 +665,9 @@ def tasks(items, records):
                 duration_ms=sum(s.get("duration_ms", 0) for s in steps),
                 usage=totals(steps) if all(checked_usage(s.get("usage")) for s in steps) else None,
                 checks=[s.get("proposal_check", {}).get("status") for s in steps],
+                check_causes=[s["proposal_check"]["cause"] for s in steps
+                              if s.get("proposal_check", {}).get("cause")],
+                check_retries=sum(bool(s.get("check_retry")) for s in steps),
                 first_pass=bool(
                     full and len(steps) == 1 and passed(steps[0]) and not steps[0].get("codex_fix")
                 ),
@@ -741,6 +808,7 @@ def compact_stats(result):
                 "partial_turns",
                 "coverage",
                 "missing_events",
+                "review_responses",
             )
         }
         for key in ("completed_runs", "partial_runs", "unknown_runs"):
@@ -859,6 +927,7 @@ def stats(args):
                         "max_turns",
                         "limit_draft",
                         "resumed_draft",
+                        "check_retry",
                         "strategy",
                         "prompt_version",
                         "progress",

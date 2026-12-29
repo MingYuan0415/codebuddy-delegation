@@ -21,6 +21,12 @@ The append-only ledger at `~/.local/state/codebuddy-delegation/usage.jsonl` link
 
 ## Exploration costs
 
+`exploration.read_errors` includes all observed failed reads. `new_file_probes` counts a first missing-file response for an explicitly named absent destination. These probes are excluded from stall signals and `unprojected_read_errors`. While the local cache exists, reports can recover classifications for older attempts without rewriting the ledger. `unclassified_read_errors` counts older failed reads whose probe status remains unknown.
+
+`tasks.checks.statuses` includes unavailable and skipped attempts. `causes` summarizes identifiable diagnostics and `automatic_retries` counts attempts triggered by an opt-in check correction. `tasks.cost.retry_credits` counts only the additional attempts in decided chains with known retry prices. Compare `priced_retries` with `retried_chains` for coverage.
+
+With `--codex`, `codex.review_responses` measures the responses issuing apply and review commands. A timestamp must land in a completed tool call with one unambiguous response in a reconciled, completed turn. Counts are deduplicated by thread, turn and response. Compare `matched_events` with `events`. These tokens are already included in whole-turn totals. A single command can also perform unrelated work, and separate review or repair steps can fall outside the measured responses.
+
 Use `stats --project . --tasks --group-by strategy,prompt` for JSON measurements. Earlier attempts are grouped as standard with a legacy prompt. Cached events can supply partial evidence until they expire. Read the sample counts alongside totals. Each observed tool contributes to `first_edit`, while `first_edit_turn` identifies the model call issuing the first edit. The preceding calls contribute to `pre_edit_usage` and `pre_edit_credits`. A run without edits contributes its known credits once. Partial reads and incomplete streams can understate exploration.
 
 `credits_per_accepted_chain` divides the cost of fully priced decided chains, including failures, by their accepted count. `brief_exceeds_retained` compares all user briefs in each accepted chain against retained added bytes at verification. The comparison includes retry briefs and excludes reference excerpts. Retained bytes follow the existing exact-line comparison, including whitespace and line endings. Use `brief_comparison_samples` to check coverage.

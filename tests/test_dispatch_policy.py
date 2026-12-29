@@ -3,6 +3,8 @@
 import json
 import contextlib
 import io
+import tempfile
+from pathlib import Path
 import sys
 import unittest
 
@@ -13,10 +15,74 @@ import activity
 import dispatch
 import common
 import delegate
+import progress
+import proposal_checks
 import tokens
 
 
 class Observation(unittest.TestCase):
+    def test_failure_locations_ignore_callers_and_include_stacks(self):
+        for diagnostic in (
+            'File "/work/test.py", line 10\nFile "/work/fixture.py", line 2\nAssertionError: 4',
+            'In file included from /work/test.c:4:\n/work/private.h:9:5: error: missing type',
+            'check failed line 8',
+        ):
+            result = proposal_checks.diagnosis("failed", diagnostic, ["test.c", "test.py"])
+            self.assertNotIn("location", result)
+        result = proposal_checks.diagnosis("failed", "/work/test.c:9:4: error: unknown", ["test.c"])
+        self.assertEqual(result, dict(cause="compile", location=dict(path="test.c", line=9)))
+
+    def test_cached_classification_leaves_costs_and_ledgers_unchanged(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            old = dict(read_errors=1, unprojected_read_errors=1, credits=3.09, signals={})
+            self.assertEqual(progress.classify_legacy(folder, old, ["new.c"]), old)
+            common.write_json(folder / "before.json", {"files": {}})
+            common.write_json(folder / "events.json", [
+                dict(type="function_call", name="Read", arguments=dict(file_path="new.c"), call_id="r"),
+                dict(type="function_call_output", call_id="r", is_error=True, output="ENOENT")])
+            result = progress.classify_legacy(folder, old, ["new.c"])
+            self.assertEqual(result["credits"], old["credits"])
+            self.assertEqual(result["new_file_probes"], 1)
+            self.assertEqual(result["unprojected_read_errors"], 0)
+            self.assertEqual(old["unprojected_read_errors"], 1)
+            self.assertEqual(progress.summarize([dict(progress={**old, "first_edit": 1})])
+                             ["unclassified_read_errors"], 1)
+
+    def test_one_missing_file_probe_per_new_scope_is_not_a_stall(self):
+        scopes = ["a.h", "b.h", "c.h", "present.h", "dir"]
+        files = ["present.h", "dir/fake.h"]
+        tracker = activity.Tracker(files, scopes)
+        records = []
+
+        def read(path, reason="File does not exist"):
+            records.extend([
+                dict(type="function_call", name="Read", arguments=dict(file_path=path), call_id="r"),
+                dict(type="function_call_output", call_id="r", is_error=True, output=reason),
+            ])
+            for event in records[-2:]:
+                tracker.observe(event)
+
+        for path in scopes[:3]:
+            read("/work/" + path)
+        self.assertFalse(tracker.signals())
+        self.assertIsNone(tracker.stalled(4))
+        read("a.h")
+        read("missing.h")
+        read("dir/missing.h")
+        read("present.h")
+        self.assertEqual(tracker.stalled(4), "unproductive_reads")
+        observed = progress.observe(records, projected=files, scopes=scopes)
+        self.assertEqual(observed["read_errors"], 7)
+        self.assertEqual(observed["new_file_probes"], 3)
+        self.assertEqual(observed["signals"]["read_errors"], 4)
+        self.assertEqual(observed["signals"]["unprojected_read_errors"], 3)
+        self.assertEqual(progress.summarize([{"progress": observed}])["new_file_probes"], 3)
+        tracker = activity.Tracker([], scopes)
+        read("b.h", "Permission denied")
+        self.assertEqual(tracker.counts["new_file_probes"], 0)
+        self.assertEqual(tracker.read_errors, 1)
+
     def test_usage_update_before_edit_is_not_a_confirmed_stall(self):
         args = delegate.parser().parse_args(["run", "--task", "edit", "--budget-output", "80"])
         budget = tokens.Budget(common.DEFAULTS, args, [])

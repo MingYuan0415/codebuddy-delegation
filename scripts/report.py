@@ -432,6 +432,19 @@ def historical_tables(data):
         )
         per_chain = tasks["credits_per_accepted_chain"]
         cost = tasks["cost"]
+        if costs["read_errors"]:
+            yield (
+                "读取失败分类",
+                ["读取失败总数", "已确认新文件探测", "无法补分类的历史记录"],
+                [[costs["read_errors"], costs["new_file_probes"], costs["unclassified_read_errors"]]],
+            )
+        if cost["retried_chains"]:
+            yield (
+                "返工追加成本",
+                ["返工任务", "已计价返工任务", "返工 Credits", "检查触发的重试次数"],
+                [[cost["retried_chains"], cost["priced_retries"], price(cost["retry_credits"]),
+                  tasks["checks"]["automatic_retries"]]],
+            )
         yield (
             "已判定任务成本",
             ["Credits", "未通过 Credits", "未通过占比", "每百行保留新增 Credits", "保留样本"],
@@ -473,6 +486,14 @@ def historical_tables(data):
         rows,
     )
     checks = tasks["checks"]
+    if checks["statuses"]:
+        yield (
+            "隔离检查执行结果",
+            ["通过", "失败", "依赖或环境不可用", "超时", "跳过"],
+            [[checks["statuses"].get(k, 0) for k in ("passed", "failed", "unavailable", "timeout", "skipped")]],
+        )
+    if checks["causes"]:
+        yield "隔离检查诊断", ["原因", "次数"], sorted(checks["causes"].items())
     yield (
         "隔离测试",
         ["启用任务", "启用率", "首次样本", "首次通过率", "返修样本", "末次返修通过率"],
@@ -489,6 +510,14 @@ def historical_tables(data):
     )
     if "codex" in data:
         codex = data["codex"]
+        review = codex["review_responses"]
+        usage = review["usage"] or {}
+        yield (
+            "Codex 发起应用或审核的响应（已计入完整轮次）",
+            ["事件", "匹配事件", "去重响应", "非缓存输入", "输出"],
+            [[review["events"], review["matched_events"], review["responses"],
+              num(usage.get("uncached_input")), num(usage.get("output_tokens"))]],
+        )
         rows = []
         for name, count, field in (
             ("完整轮次", "matched_turns", "completed_usage"),
@@ -617,7 +646,8 @@ def history_view(data, format_name):
         "任务指标按首轮所在周统计。推理占比只覆盖有明细的输出。破折号表示证据不足。"
     )
     if "codex" in data:
-        note += "Codex 按关联轮次去重，含同期其他工作。节省比例需同题对照。"
+        note += ("Codex 按关联轮次去重，含同期其他工作。应用或审核响应可包含同次调用的其他操作，"
+                 "也可能遗漏单独进行的修正。节省比例需同题对照。")
     html = format_name == "html"
     if html:
         parts = [page_start(title), "<p>" + escape(filters) + "</p></header>"]

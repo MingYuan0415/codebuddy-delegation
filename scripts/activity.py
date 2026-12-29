@@ -19,8 +19,11 @@ def blocks(event):
 
 
 class Tracker:
-    def __init__(self, projected=None):
+    def __init__(self, projected=None, scopes=()):
         self.projected = set(projected) if projected is not None else None
+        self.new_paths = {path for path in scopes if self.projected is not None
+                          and path not in self.projected
+                          and not any(p.startswith(path + "/") for p in self.projected)}
         self.calls = {}
         self.reads = set()
         self.edits = set()
@@ -68,6 +71,13 @@ class Tracker:
         error = bool(block.get("is_error"))
         if tool == "Read":
             if error:
+                if path in self.new_paths:
+                    self.new_paths.remove(path)
+                    message = str(block.get("content") or "").lower()
+                    if any(text in message for text in
+                           ("file does not exist", "no such file or directory", "enoent")):
+                        self.counts["new_file_probes"] += 1
+                        return
                 self.read_errors += 1
                 if self.projected is not None and path not in self.projected:
                     self.counts["unprojected_read_errors"] += 1
@@ -80,6 +90,7 @@ class Tracker:
         else:
             self.failed_edits = 0
             self.counts["completed_edits"] += 1
+            self.new_paths.discard(path)
             if self.projected is not None:
                 self.projected.add(path)
 

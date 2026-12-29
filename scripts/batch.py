@@ -11,7 +11,7 @@ from common import check_enabled, dump
 
 ENTRY = Path(__file__).with_name("delegate.py")
 MULTIPLE = {"scope", "context", "reference", "check_package", "check_context"}
-STRINGS = {"task", "kind", "strategy", "check", "model", "budget_policy", "login_source"}
+STRINGS = {"task", "kind", "strategy", "check", "check_ninja", "model", "budget_policy", "login_source"}
 INTEGERS = {"max_turns", "check_timeout", "budget_input", "budget_uncached", "budget_output"}
 
 
@@ -25,7 +25,10 @@ def arguments(row):
         option = "--" + key.replace("_", "-") + "="
         if key == "brief":
             continue
-        if key in MULTIPLE:
+        if key == "retry_on_check_failure" and type(value) is bool:
+            if value:
+                result.append("--retry-on-check-failure")
+        elif key in MULTIPLE:
             if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
                 raise ValueError(f"Expected a path array for {key}")
             result.extend(option + name for name in value)
@@ -55,7 +58,8 @@ def execute(job):
             return dict(task=row["task"], **head)
         if process.returncode == 1 and process.stdout:
             failure = json.loads(process.stdout)
-            return {k: failure.get(k) for k in ("task", "id", "issues", "resumable", "models")}
+            return {k: failure.get(k) for k in ("task", "id", "issues", "resumable", "models",
+                                                "parent", "check_retry")}
         return dict(task=row["task"], issues=[f"Dispatch exited {process.returncode}. See stderr"])
     except (OSError, ValueError) as error:
         return dict(task=row["task"], issues=[str(error)])

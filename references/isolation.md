@@ -48,7 +48,8 @@ Use `run-batch` for independent new assignments. Pass a JSON array on stdin. Eac
 | Optional row fields | Type |
 | --- | --- |
 | `context`, `reference`, `check_argv`, `check_context`, `check_package` | Arrays of strings |
-| `model`, `kind`, `strategy`, `check`, `budget_policy`, `login_source` | Strings |
+| `model`, `kind`, `strategy`, `check`, `check_ninja`, `budget_policy`, `login_source` | Strings |
+| `retry_on_check_failure` | Boolean, defaults to false |
 | `check_timeout`, `max_turns`, `budget_input`, `budget_uncached`, `budget_output` | Positive integers |
 
 ```sh
@@ -62,7 +63,7 @@ python3 "$D" run-batch --dry-run <<'JOBS'
 JOBS
 ```
 
-Replace the example paths with the selected project files. Omit `--dry-run` to dispatch. The batch validates every projection and checks for overlaps within the list before starting any worker. Each worker rechecks the checkout, registration and active conflicts at dispatch. `--wait SECONDS` allows a bounded wait per worker for outside conflicts. Successful rows include the ID and review header. Read their full patches with `inspect ID... --format diff`. A failed row leaves siblings available for review. The batch leaves application and retries to Codex. A zero exit code and empty `issues` list report successful generation. Review `checks_to_review` and every row's `proposal_check` for failed, timed out, skipped or unavailable checks before deciding whether to integrate.
+Replace the example paths with the selected project files. Omit `--dry-run` to dispatch. The batch validates every projection and checks for overlaps within the list before starting any worker. Each worker rechecks the checkout, registration and active conflicts at dispatch. `--wait SECONDS` allows a bounded wait per worker for outside conflicts. Successful rows include the ID and review header. Read their full patches with `inspect ID... --format diff`. A failed row leaves siblings available for review. A zero exit code and empty `issues` list report successful generation. Review `checks_to_review` and every row's `proposal_check` for failed, timed out, skipped or unavailable checks before deciding whether to integrate.
 
 ## Dispatch and progress
 
@@ -74,7 +75,7 @@ Use `run --dry-run` with a normal brief to check the scope and preview up to 24 
 
 Repeat `--reference PATH[:START-END]` for numbered UTF-8 excerpts. Lines are one-based and inclusive. The full file is projected read-only unless already in scope. Apply the same privacy review to the whole file as for `--context`. Excerpts come from the prepared candidate, including inherited edits. Retries retain the strategy and file set. Supply fresh excerpts within that set for each correction.
 
-`pending --project .` shows active work, outstanding reviews, corrections, unapplied approvals and pending verification. Live counters reflect events flushed so far. Advisory signals flag eight pre-edit model calls, four consecutive pre-edit calls without tools, three failed reads, or 64 KiB of pre-edit Read output. Check paths and consider a narrower reference. Repeated identical reads between edits, failed reads outside the projection, repeated identical edits and edit failures also have counters. Three occurrences raise an advisory signal. Check the actual tool results before diagnosing a missing input.
+`pending --project .` shows active work, outstanding reviews, corrections, unapplied approvals and pending verification. Live counters reflect events flushed so far. Advisory signals flag eight pre-edit model calls, four consecutive pre-edit calls without tools, three unexpected failed reads, or 64 KiB of pre-edit Read output. A first missing-file probe at an explicitly named new path counts separately. Repeated identical reads between edits, failed reads outside the projection, repeated identical edits and edit failures also have counters. Three occurrences raise an advisory signal. Check the actual tool results before diagnosing a missing input.
 
 `pending --compact --path PATH` finds active and unfinished proposals whose scopes or contexts overlap a planned local write, including parent directories. Repeat the path option to check several writes. These results are advisory. Completed proposals hold no reservation. Snapshot verification still runs at application. Use `--readonly` with `status --compact` or `pending` when the state directory is read-only.
 
@@ -138,6 +139,36 @@ TASK
 ```
 
 Only clean, verified candidates reach the check. Each check uses a disposable copy with read-only contracts, a temporary home, system tools and an isolated network namespace. The model's tool list stays restricted to file operations. The check cannot modify the retained candidate. `proposal_check` reports `passed`, `failed`, `timeout`, `unavailable` or `skipped`, duration and a bounded failure tail where available. Review the failure even when proposal generation succeeded. Codex decides whether to revise and runs the project checks after integration.
+
+### Host C targets
+
+For a test with shared sources or ordered fake headers, select an existing trusted Ninja build directory relative to the outer checkout and the name of one previously built host C executable. Use the ordinary unsanitized target with assertions enabled. For example, for a test built in `build/host` run
+
+```sh
+python3 "$D" run --dry-run --task bounds --kind regression --strategy focused \
+  --scope tests/test_ranges.c --check-ninja build/host:range_test <<'TASK'
+Extend the range test. With a 16-byte buffer and an 8-byte request, accept
+offset 8 and reject offset 9. Reuse the existing fixture.
+TASK
+```
+
+Review `check_contexts` and `projection.offline_target` before dispatch. The runner queries `ninja -t commands` and `ninja -t deps` for that target. It resolves literal headers in the original sources before dispatch, including forwarding headers absent from dependency logs. Files outside the model projection become separate check-only inputs. The model receives neither those files nor the build tree. Generated includes cannot request new host files. As with explicit check contexts, only select non-sensitive inputs suitable for the generated test to read.
+
+The sandbox recompiles the selected translation units with its own `cc`, links a new executable and runs it with no arguments. The recipe supports direct GCC-style C compilations, ordered project include directories, simple defines, forced headers, common warnings and selected link flags. It never runs Ninja build steps, shell commands or existing binaries. The build metadata must describe the intended configuration. Regenerate it after build-rule changes. For custom steps, libraries, generated files, cross builds or unsupported flags, use `--check-argv` with explicit inputs or the project's integration tests. The result covers just the selected target.
+
+### Check failures and retries
+
+If `proposal_check` reports `unavailable`, use its `cause` and `hint` to correct the environment. With a clean unapplied proposal, `recheck ID` repeats the check offline. Pass new check options to replace the recipe. For example, when shared sources become ready, use
+
+```sh
+python3 "$D" recheck "$ID" --check-ninja build/host:range_test
+```
+
+This command revalidates the proposal and current inputs, runs in a temporary copy and returns zero on a pass. Exit 1 reports an unsuccessful check and exit 2 a setup error. It makes no model call. `pending` and `stats` still describe the original check. A passing recheck leaves the approval and application snapshot intact. If an original check-only input has changed, `apply_blocked` reports why the old patch cannot be applied. Reassess against the current tree. Verify any additional inputs again at integration.
+
+For a new assignment with a settled contract, `--retry-on-check-failure` allows **one extra paid attempt**. It defaults off. Use it only when the expected behavior is already available to the worker and the test should pass. A failing regression for a pending implementation belongs in manual review.
+
+An eligible built-in check must identify a syntax, compile or assertion failure with a line in a changed file. The retry gets the original brief, failure category and location. Diagnostic text stays local. The original scope, budget and rework limit apply. A missing dependency, timeout, flagged result, exhausted budget or custom check cannot trigger another call. The parent is marked for rework. The child requires full cumulative review and manual application even when its check passes. If interrupted, inspect `pending` and the parent before retrying.
 
 ## Review and recovery
 

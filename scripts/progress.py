@@ -34,8 +34,8 @@ def amount(value):
     return type(value) in (float, int) and isfinite(value) and value >= 0
 
 
-def observe(records, references=(), projected=None):
-    tracker = Tracker(projected)
+def observe(records, references=(), projected=None, scopes=()):
+    tracker = Tracker(projected, scopes)
     calls, before = Counter(), Counter()
     rows, totals, pending_reads = {}, {}, {}
     tool_messages = set()
@@ -118,16 +118,42 @@ def observe(records, references=(), projected=None):
     if first_edit is None and complete:
         result["pre_edit_credits"] = credits
     result.update(tracker.counts)
-    result["signals"] = {k: result[k] for k, limit in LIMITS.items() if result.get(k, 0) >= limit}
+    if projected is not None:
+        result["new_file_probes"] = tracker.counts["new_file_probes"]
+    advisory = dict(result, read_errors=tracker.read_errors)
+    result["signals"] = {k: advisory[k] for k, limit in LIMITS.items() if advisory.get(k, 0) >= limit}
     result["signals"].update(tracker.signals())
     return result
 
 
-def read(folder, references=(), projected=None):
+def read(folder, references=(), projected=None, scopes=()):
     try:
-        return observe(events(folder), references, projected)
+        return observe(events(folder), references, projected, scopes)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
         return {}
+
+
+def classify_legacy(folder, observed, scopes):
+    """Recover only read classifications. Leave recorded usage and prices untouched."""
+    if not observed.get("read_errors") or "new_file_probes" in observed or not scopes:
+        return observed
+    try:
+        previous = folder / "previous"
+        projected = ([p.relative_to(previous).as_posix() for p in previous.rglob("*") if p.is_file()]
+                     if previous.is_dir() else read_json(folder / "before.json")["files"])
+        replay = read(folder, projected=projected, scopes=scopes)
+        if replay.get("read_errors") != observed["read_errors"]:
+            return observed
+        keys = ("new_file_probes", "unprojected_read_errors", "other_read_errors")
+        updated = dict(observed, **{k: replay.get(k, 0) for k in keys})
+        signals = dict(observed.get("signals", {}))
+        for key in ("read_errors", "unprojected_read_errors"):
+            signals.pop(key, None)
+            if key in replay["signals"]:
+                signals[key] = replay["signals"][key]
+        return dict(updated, signals=signals)
+    except (OSError, ValueError, TypeError, KeyError):
+        return observed
 
 
 def pending(root, *, compact=False, paths=(), readonly=False):
@@ -140,10 +166,11 @@ def pending(root, *, compact=False, paths=(), readonly=False):
         if run["id"] not in records:
             folder = folder_for(run["id"])
             try:
-                projected = read_json(folder / "before.json")["files"]
+                projected = (patches.tree(folder / "previous") if (folder / "previous").is_dir()
+                             else read_json(folder / "before.json")["files"])
             except FileNotFoundError:
                 projected = None
-            data = read(folder, run.get("references", ()), projected)
+            data = read(folder, run.get("references", ()), projected, run["scopes"])
             try:
                 data["advice"] = read_json(folder / "advice.json")
             except FileNotFoundError:
@@ -225,6 +252,7 @@ def summarize(items):
     total = sum(r["credits"] for r in paired)
     return dict(
         samples=len(rows), first_edit_samples=len(turns),
+        unclassified_read_errors=sum(r.get("read_errors", 0) for r in rows if "new_file_probes" not in r),
         first_edit_turn_median=median(turns) if turns else None,
         signals=Counter(key for r in rows for key in r["signals"]),
         no_edit=sum(r["first_edit"] is None for r in rows),
@@ -236,6 +264,6 @@ def summarize(items):
         no_edit_credits=round(sum(r["credits"] for r in known if r["first_edit"] is None), 6)
         if known else None,
         **{key: sum(r.get(key, 0) for r in rows) for key in
-           ("reference_reads", "read_errors", "pre_edit_read_bytes", "unprojected_read_errors",
+           ("reference_reads", "read_errors", "new_file_probes", "pre_edit_read_bytes", "unprojected_read_errors",
             "repeated_reads", "repeated_edits", "edit_errors", "completed_edits")},
     )
