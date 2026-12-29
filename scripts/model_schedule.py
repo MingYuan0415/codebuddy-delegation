@@ -11,6 +11,7 @@ SUGGESTIONS = dict(
     algorithm=KIMI,
     tool=KIMI,
     test=KIMI,
+    mock=KIMI,
     module=DEEPSEEK,
     refactor=DEEPSEEK,
     data=DEEPSEEK,

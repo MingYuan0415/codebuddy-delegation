@@ -4,7 +4,7 @@ import sys
 from collections import Counter
 
 from activity import Tracker
-from common import BUDGETS, dump, write_json
+from common import BUDGETS, DEEPSEEK, dump, write_json
 
 CACHE = "cache_read_input_tokens"
 
@@ -184,6 +184,7 @@ class Budget:
         self.advice = None
         self.stopped = None
         self.stalled_since = None
+        self.turn_cap = None
         for item in prior:
             budget = item.get("budget", {})
             if not args.budget_policy:
@@ -207,6 +208,18 @@ class Budget:
             value >= self.limits[key] for key, value in self.previous.items()
         ):
             raise ValueError("Retry already at its stop budget. Reassess or set a new limit")
+
+    def watch_model(self, model, limit):
+        self.turn_cap = limit if model == DEEPSEEK else None
+
+    def early_advice(self, turns):
+        if self.turn_cap is None:
+            return None
+        if turns >= self.turn_cap - 2:
+            return "finish_current_changes" if self.tracker.edit_attempts else "split_or_supply_example"
+        if not self.tracker.edit_attempts and (turns >= 4 or self.tracker.counts["repeated_reads"] >= 2):
+            return "narrow_scope_or_supply_example"
+        return None
 
     def warn(self, usage, source):
         totals = dict(self.previous)
@@ -252,17 +265,25 @@ class Budget:
                 self.stopped = stalled or "limit"
                 raise BudgetStop("Budget stopped execution: " + self.stopped)
             signals = self.tracker.signals()
-            if reached or stalled or signals or self.alerts:
+            early = self.early_advice(turns)
+            if reached or stalled or signals or self.alerts or early:
                 action = ("check_inputs_or_split" if stalled or signals else
-                          "finish_or_split" if reached else "check_progress")
+                          early or ("finish_or_split" if reached else "check_progress"))
                 notice = dict(action=action, limits_reached=reached, stalled=stalled, signals=signals)
+                if early:
+                    notice["turns_left_estimate"] = max(0, self.turn_cap - turns)
                 if self.advice != notice:
                     if self.folder:
                         write_json(self.folder / "advice.json", notice)
-                    if stalled and (self.advice or {}).get("stalled") != stalled:
+                    if ((stalled and (self.advice or {}).get("stalled") != stalled)
+                            or (early and (self.advice or {}).get("action") != action)):
                         print(dump(dict(event="progress", task=self.task, **notice)),
                               file=sys.stderr, flush=True)
                     self.advice = notice
+            elif self.advice:
+                self.advice = None
+                if self.folder:
+                    (self.folder / "advice.json").unlink(missing_ok=True)
 
     def finish(self, usage):
         valid = checked_usage(usage)

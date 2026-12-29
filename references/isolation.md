@@ -26,14 +26,14 @@ The weekday schedule in [the workflow](../SKILL.md#choose-work) uses `Asia/Shang
 
 An explicit `--model kimi-k3.2-flash` or `--model deepseek-v4.1-flash` overrides the clock. That choice follows the task through retries until explicitly changed. Retries of older tasks without selection metadata retain their model. The optional user setting `model_policy` defaults to `schedule` even when the legacy `model` field exists. Set `model_policy` to `fixed` to use that field as a fixed default. A failed call is reported without silently sending a second request.
 
-Use `status` to see the selected model and next switch. `status --at` previews a timestamp without changing the clock, registration or future dispatches. It accepts Beijing local time or an explicit offset. `doctor` follows the same selection and accepts `--model`.
+Use `status` to see the selected model and next switch. On a new machine install the entire skill including `references/baselines/`. Local comparison history is optional. Check the [source of the advice](evaluation.md#controlled-evaluation) separately from registration and login. `status --at` previews a timestamp without changing the clock, registration or future dispatches. It accepts Beijing local time or an explicit offset. `doctor` follows the same selection and accepts `--model`.
 
 ```sh
 python3 "$D" status --at 2026-12-25T11:59:59
 python3 "$D" status --compact --at 2026-12-25T04:00:00Z
 ```
 
-The optional `status --kind KIND` suggestion is a workload heuristic. It reports the count of verified single-model tasks of that kind in the current project. `algorithm`, `tool`, `regression` and `test` suggest Kimi. `module`, `implementation`, `refactor` and `data` suggest DeepSeek. `docs` and `other` follow the selected model. Record the category with `run --kind KIND`. Retries inherit the original category. Use [paired evidence](evaluation.md#controlled-evaluation) to decide whether optional delegation is worthwhile.
+The optional `status --kind KIND` suggestion is a workload heuristic. It reports the count of verified single-model tasks of that kind in the current project. `algorithm`, `tool`, `mock`, `regression` and `test` suggest Kimi. `module`, `implementation`, `refactor` and `data` suggest DeepSeek. `docs` and `other` follow the selected model. Record the category with `run --kind KIND`. Retries inherit the original category. Use [paired evidence](evaluation.md#controlled-evaluation) to decide whether optional delegation is worthwhile.
 
 ## Parallel assignments
 
@@ -63,7 +63,7 @@ python3 "$D" run-batch --dry-run <<'JOBS'
 JOBS
 ```
 
-Replace the example paths with the selected project files. Omit `--dry-run` to dispatch. The batch validates every projection and checks for overlaps within the list before starting any worker. Each worker rechecks the checkout, registration and active conflicts at dispatch. `--wait SECONDS` allows a bounded wait per worker for outside conflicts. Successful rows include the ID and review header. Read their full patches with `inspect ID... --format diff`. A failed row leaves siblings available for review. A zero exit code and empty `issues` list report successful generation. Review `checks_to_review` and every row's `proposal_check` for failed, timed out, skipped or unavailable checks before deciding whether to integrate.
+Replace the example paths with the selected project files. Omit `--dry-run` to dispatch. The batch validates every projection and checks for overlaps within the list before starting any worker. Each worker rechecks the checkout, registration and active conflicts at dispatch. `--wait SECONDS` allows a bounded wait per worker for outside conflicts. Successful rows include the ID and review header. Read their full patches with `inspect ID... --format diff`. A failed row leaves siblings available for review. A zero exit code and empty `issues` list report successful generation. Review `checks_to_review` and every row's `proposal_check` for deferred, failed, timed out, skipped or unavailable checks before deciding whether to integrate.
 
 ## Dispatch and progress
 
@@ -73,7 +73,7 @@ Use `run --wait SECONDS` to wait for free capacity or non-overlapping paths. The
 
 Use `run --dry-run` with a normal brief to check the scope and preview up to 24 file names with line counts, projected bytes, selected model, check mode, turn limit and splitting hints. This uses a temporary snapshot and makes no model request. Include the exact example and interface files named in the brief. A directory may project many more inputs than needed.
 
-Repeat `--reference PATH[:START-END]` for numbered UTF-8 excerpts. Lines are one-based and inclusive. The full file is projected read-only unless already in scope. Apply the same privacy review to the whole file as for `--context`. Excerpts come from the prepared candidate, including inherited edits. Retries retain the strategy and file set. Supply fresh excerpts within that set for each correction.
+Repeat `--reference PATH[:START-END]` for numbered UTF-8 excerpts. Lines are one-based and inclusive. The full file is projected read-only unless already in scope. Apply the same privacy review to the whole file as for `--context`. Excerpts come from the prepared candidate, including inherited edits. Retries retain the strategy and file set. Supply fresh excerpts within that set for each correction. Without an explicit reference, Kimi can receive one sibling example of the same file type from the read-only projection. It uses up to 12 lines and 768 source bytes. The preview shows `projection.auto_reference`. This never selects additional files from the checkout.
 
 `pending --project .` shows active work, outstanding reviews, corrections, unapplied approvals and pending verification. Live counters reflect events flushed so far. Advisory signals flag eight pre-edit model calls, four consecutive pre-edit calls without tools, three unexpected failed reads, or 64 KiB of pre-edit Read output. A first missing-file probe at an explicitly named new path counts separately. Repeated identical reads between edits, failed reads outside the projection, repeated identical edits and edit failures also have counters. Three occurrences raise an advisory signal. Check the actual tool results before diagnosing a missing input.
 
@@ -97,6 +97,8 @@ The runner accumulates observed usage across the task's retries. Explicit positi
 | `warn` | Emit advice and allow execution to continue. |
 | `stop` | Stop on the first observed 100% limit. Reassess an exhausted chain before retrying with an explicit new budget. |
 
+DeepSeek receives an early advisory after four observed requests without an edit or two repeated reads before an edit. Near the turn cap the runner estimates remaining calls and suggests finishing existing edits or splitting unstarted work. These signals appear in live progress and leave the budget and stop rules unchanged.
+
 A suspected stall means eight observed requests without an edit, at least four requests with three repeated reads or read errors before editing, or three consecutive failed edits with no tool result pending. A request can report usage before its edits arrive. Stopping terminates only the current isolated execution and leaves its output ineligible for approval. Streamed counts may arrive late or in a single large increment. Final-only counters support reporting only. None of these policies guarantees an exact provider charge.
 
 Focused single-scope test, regression and documentation tasks with at most five projected files and 32 KiB use up to 12 turns. Other tasks use the configured `max_turns` (default 18). A smaller configured cap is honored. An explicit positive `--max-turns` overrides either limit. Split large fixture and lifecycle work around stable interfaces before increasing the limit. `tests`, `regressions` and `documentation` normalize to `test`, `regression` and `docs`.
@@ -113,7 +115,7 @@ Bubblewrap gives the native CLI the selected login environment, runtime librarie
 
 ## Proposal checks
 
-`--check auto` is the default. Checks operate on changed files in the verified copy. Use `--check none` to defer them to integration. The `performed` field lists completed built-in checks. A successful syntax check only establishes syntax.
+`--check auto` is the default. Checks operate on changed files in the verified copy. Use `--check deferred` to reserve a later offline check while dependencies are in progress. It takes no check-only inputs until recheck. Use `--check none` to opt out without a reminder. The `performed` field lists completed built-in checks. A successful syntax check only establishes syntax.
 
 | Files | Automatic action |
 | --- | --- |
@@ -122,7 +124,7 @@ Bubblewrap gives the native CLI the selected login environment, runtime librarie
 | Markdown | Check simple local heading links and reciprocal README language links when both files and the language switcher are present. |
 | Other inputs | Leave verification to the host. |
 
-Test detection uses the `test` or `regression` kind, or paths all following test directory or filename conventions. The sandbox uses system tools, so imports or headers in a separate environment may be missing. Use `--check python-syntax`, `--check c-syntax`, `--check c-test` or `--check markdown` for a specific check. The C test recipe expects each selected source to build independently. Use a custom command for shared fixtures and project flags.
+Test detection uses the `test`, `mock` or `regression` kind, or paths all following test directory or filename conventions. The sandbox uses system tools, so imports or headers in a separate environment may be missing. Use `--check python-syntax`, `--check c-syntax`, `--check c-test` or `--check markdown` for a specific check. The C test recipe expects each selected source to build independently. Use a custom command for shared fixtures and project flags.
 
 Use `--check python-unittest` to run projected `test*.py` suites. Include the necessary tests and imports in the projection. An empty suite fails the check. For another test runner supply a JSON argument array chosen by the host, for example `--check-argv '["python3","tests/run_host.py"]'`. The command runs directly from `/work`. A host test script can invoke `cc` and execute the result. `--check-timeout SECONDS` overrides the 60 second default. Retries inherit the check and its timeout unless explicitly replaced.
 
@@ -138,9 +140,13 @@ Test the image dimensions with a small synthetic input. Preserve the existing fi
 TASK
 ```
 
-Only clean, verified candidates reach the check. Each check uses a disposable copy with read-only contracts, a temporary home, system tools and an isolated network namespace. The model's tool list stays restricted to file operations. The check cannot modify the retained candidate. `proposal_check` reports `passed`, `failed`, `timeout`, `unavailable` or `skipped`, duration and a bounded failure tail where available. Review the failure even when proposal generation succeeded. Codex decides whether to revise and runs the project checks after integration.
+Automatic checks require clean, verified candidates. Explicit offline rechecks can also assess verified turn-limit drafts. Each check uses a disposable copy with read-only contracts, a temporary home, system tools and an isolated network namespace. The model's tool list stays restricted to file operations. The check cannot modify the retained candidate. `proposal_check` reports `passed`, `failed`, `timeout`, `unavailable`, `deferred` or `skipped`, with duration and a bounded failure tail where available. Review the failure even when proposal generation succeeded. Codex decides whether to revise and runs the project checks after integration.
 
 ### Host C targets
+
+For one existing C test file in scope, `auto` looks for a unique direct executable in `build`, `build/host`, `build-host`, `tests/build` and up to 32 `build/agent/host/*/none` directories. The lookup uses Ninja graph queries on the original source. It runs before dispatch. Ambiguous, missing or unsupported targets fall back to ordinary isolated C checks. Explicit check contexts and recipes bypass discovery.
+
+Preview `projection.offline_target.selector` and `check_contexts` before using generated tests with additional files. Select `--check c-test` or `--check c-syntax` to stay within the model projection. If an inferred input conflicts with parallel edits, use `--check deferred` and choose the target after the edits settle.
 
 For a test with shared sources or ordered fake headers, select an existing trusted Ninja build directory relative to the outer checkout and the name of one previously built host C executable. Use the ordinary unsanitized target with assertions enabled. For example, for a test built in `build/host` run
 
@@ -164,7 +170,11 @@ If `proposal_check` reports `unavailable`, use its `cause` and `hint` to correct
 python3 "$D" recheck "$ID" --check-ninja build/host:range_test
 ```
 
-This command revalidates the proposal and current inputs, runs in a temporary copy and returns zero on a pass. Exit 1 reports an unsuccessful check and exit 2 a setup error. It makes no model call. `pending` and `stats` still describe the original check. A passing recheck leaves the approval and application snapshot intact. If an original check-only input has changed, `apply_blocked` reports why the old patch cannot be applied. Reassess against the current tree. Verify any additional inputs again at integration.
+This command revalidates the proposal and current inputs, runs in a temporary copy and returns zero on a pass. Exit 1 reports an unsuccessful check and exit 2 a setup error. It makes no model call.
+
+For deferred proposals, `recheck ID` defaults to automatic selection and records a separate observation. For other proposals it reuses the retained recipe and only records with `--record`. Use `--readonly` to skip recording. The observation records the recipe type, timing, status and diagnostic categories without command output. Only the latest attempt can receive a recorded result.
+
+`pending` and `wait` show the last recorded status and the initial check. `inspect` preserves `proposal_check` alongside `recheck_result`. The reminder clears after a recorded pass. `stats` distinguishes initial and later checks. A passing recheck leaves the approval and application snapshot intact. If an original check-only input has changed, `apply_blocked` reports why the old patch cannot be applied. Reassess against the current tree. Verify any additional inputs again at integration.
 
 For a new assignment with a settled contract, `--retry-on-check-failure` allows **one extra paid attempt**. It defaults off. Use it only when the expected behavior is already available to the worker and the test should pass. A failing regression for a pending implementation belongs in manual review.
 
@@ -184,7 +194,7 @@ Record `review RUN_ID --review rework --verification skipped --reason correctnes
 
 Each correction keeps the original paths and follows [model selection](#model-selection). A clean, unapplied proposal is the starting tree for a correction. When `has_delta` is true, inspect `diff RUN_ID --delta` and refer to the cumulative patch if needed. By default a flagged, patchless or already applied attempt starts from a fresh worktree snapshot. For changed inputs, use `run --retry ID --fresh` after marking rework to start from current files without carrying parent edits. Restate essential acceptance conditions in the retry brief, especially for fresh starts. A failed or unverified model response cannot be approved. A CLI process can exit zero on a turn limit, so check `issues` and actual model metadata. Use `--max-turns` only when the assignment warrants a larger budget.
 
-For an incomplete draft, inspect `diff ID` and the reported issues. Only an isolated result with `resumable: true` can supply draft edits. This requires a verified model, a final turn-limit error, reported edit targets and a valid in-scope patch with no other issues. A stopped stream, permission denial, changed inputs or altered payload cannot be resumed. If the draft is useful, mark `review ID --review rework --verification skipped --reason turn_limit` and supply the remaining work on stdin to `run --retry ID --resume-draft --compact`. This initiates a new model request under the same retry limit. The retry must make a correction. Inspect the full cumulative patch and verify the integrated result independently. The failed parent remains unapprovable.
+For an incomplete draft, inspect `diff ID` and the reported issues. Only an isolated result with `resumable: true` can supply draft edits. Use `recheck ID` to assess it offline. A passing result still leaves the draft ineligible for approval. Inspecting a flagged draft returns its diff with exit status 1. This requires a verified model, a final turn-limit error, reported edit targets and a valid in-scope patch with no other issues. A stopped stream, permission denial, changed inputs or altered payload cannot be resumed. If the draft is useful, mark `review ID --review rework --verification skipped --reason turn_limit` and supply the remaining work on stdin to `run --retry ID --resume-draft --compact`. This initiates a new model request under the same retry limit. The retry must make a correction. Inspect the full cumulative patch and verify the integrated result independently. The failed parent remains unapprovable.
 
 If isolation, CLI setup or login fails, fix that prerequisite or keep the task local as allowed by the user's executor choice. The runtime has no direct-worktree fallback.
 
@@ -196,4 +206,4 @@ Review every patch and check its inputs independently. For unrelated proposals s
 
 ## Local rollback
 
-The user-level upgrade retains the previous skill under the private state directory in a timestamped backup, in the original subdirectory. Finish or abandon any open patch reviews first. Move the active skill directory aside and restore the saved original directory in its place. The existing Codex symlink then resolves to the previous version. Check the saved version before use. Versions predating isolated proposals edit enabled worktrees directly.
+For a Git-managed installation, reinstall the desired revision of the entire skill from the repository. Keep the existing Codex symlink and leave user configuration, login and usage history in place. Check `status --compact --readonly` after installation. Versions predating isolated proposals edit enabled worktrees directly.

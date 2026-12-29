@@ -22,6 +22,19 @@ class MergedWorkflow(unittest.TestCase):
     background = test_workflow.Workspace.background
     ready = test_workflow.Workspace.ready
 
+    def test_automatic_example_uses_only_kimi_context_and_yields_to_explicit_excerpts(self):
+        (self.repo / "src/fake.py").write_text("# fixture\ndef sample():\n    pass\n")
+        args = ("run", "--task", "fixture", "--kind", "mock", "--scope", "src/other.py",
+                "--context", "src/fake.py", "--dry-run")
+        kimi = self.cmd(*args, "--model", "kimi-k3.2-flash", brief="first")
+        self.assertEqual(kimi["projection"]["auto_reference"], "src/fake.py:2-3")
+        self.assertEqual(kimi["projection"]["files"], 1)
+        specific = self.cmd(*args, "--model", "kimi-k3.2-flash", "--reference", "src/fake.py:1-1",
+                            brief="first")
+        self.assertNotIn("auto_reference", specific["projection"])
+        other = self.cmd(*args, "--model", "deepseek-v4.1-flash", brief="first")
+        self.assertEqual(other["projection"]["reference_bytes"], 0)
+
     def test_readonly_login_and_offline_check(self):
         self.cmd("doctor", "--login-source", "local", exit=1)
         auth = self.tmp / sandbox.AUTH

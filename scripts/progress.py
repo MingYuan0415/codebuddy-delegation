@@ -195,6 +195,10 @@ def pending(root, *, compact=False, paths=(), readonly=False):
                    expired=not folder_for(run["id"]).is_dir())
         if run.get("proposal_check"):
             row["check"] = run["proposal_check"]["status"]
+        if not row["expired"]:
+            row.update(patches.check_followup(run))
+            if run.get("recheck_result"):
+                row.update(initial_check=row.get("check"), check=run["recheck_result"]["status"])
         if patches.resumable(run) and not row["expired"]:
             row["resumable"] = True
         if compact:

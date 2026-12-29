@@ -75,8 +75,38 @@ def excerpts(work, selections):
     return "\n\n".join(blocks)
 
 
+def example(work, scopes, contexts):
+    """Choose one short sibling example from already projected read-only files."""
+    for scope in scopes:
+        target = Path(scope)
+        if target.suffix.lower() not in (".py", ".md", ".c", ".h", ".cpp", ".hpp"):
+            continue
+        parent = work / target.parent
+        if not parent.is_dir():
+            continue
+        siblings = sorted(p for p in parent.iterdir()
+                          if p.suffix == target.suffix and p.is_file() and not p.is_symlink()
+                          and patches.covered(p.relative_to(work).as_posix(), contexts))
+        for sibling in siblings:
+            name = sibling.relative_to(work).as_posix()
+            with sibling.open(encoding="utf8") as stream:
+                lines = list(islice(stream, 48))
+            # Prefer the first definition or section over a license or include list.
+            pattern = {
+                ".md": r"^#{1,4} ",
+                ".py": r"^(?:async )?(?:def|class) ",
+            }.get(target.suffix.lower(), r"^[\w *]+\([^;]*$")
+            start = next((i for i, line in enumerate(lines) if re.match(pattern, line[:256])), 0)
+            end = min(len(lines), start + 12)
+            while end > start and len("".join(lines[start:end]).encode()) > 768:
+                end -= 1
+            if "".join(lines[start:end]).strip():
+                return [(name, start + 1, end)]
+    return []
+
+
 def guidance(model, kind, scopes, work, strategy):
-    test = kind in ("test", "regression") or all(
+    test = kind in ("test", "regression", "mock") or all(
         "tests" in Path(p).parts or Path(p).name.startswith("test_") for p in scopes
     )
     if kind == "docs":
@@ -92,29 +122,43 @@ def guidance(model, kind, scopes, work, strategy):
     else:
         task = "Use the nearby pattern and implement the requested behavior."
     if model == DEEPSEEK:
-        version = "deepseek-10"
+        version = "deepseek-11"
         new = [p for p in scopes if not (work / p).exists()]
         if new:
             task += f" Write new files {dump(new)} directly from the example."
         if len(new) < len(scopes):
             task += " Use targeted Read(offset, limit) for existing locations, then Edit."
-        task += (" Reuse excerpts. Avoid repeating reads or rewriting completed files. "
-                 "Stop once the requested changes are in place.")
+        task += (" Reuse excerpts. After a failed lookup, narrow it once or report the missing "
+                 "contract. Finish the smallest complete edit before exploring another path. "
+                 "Reserve the last two calls for unfinished edits and the final reply.")
         if test:
             task += " Implement only the assigned mocks and scenarios. Keep the fixture small."
     else:
-        version = "kimi-4"
+        version = "kimi-5"
         new = [p for p in scopes if not (work / p).exists()]
         if new:
             task += f" New paths {dump(new)} are absent. Write them directly."
-        if test:
+        task += (" Match the nearest example's names, layout and level of detail. "
+                 "Avoid extra abstractions, unrelated cleanup and duplicate cases.")
+        if kind == "docs":
+            task += " Keep the section order, heading levels and table structure. Update paired facts together."
+        elif kind == "mock" or (test and any(re.search(r"(mock|fake)", Path(p).stem, re.I) for p in scopes)):
+            task += (" Implement only observed calls. Reset state between cases. Follow ownership, "
+                     "callback order and teardown rules, including partial initialization.")
+        elif kind == "algorithm":
+            task += (" Derive expected values independently. State units, rounding and tolerances. "
+                     "Check both sides of discontinuities and guard intermediate overflow.")
+        elif test:
             task += (" Use the smallest fixture that fits the assigned cases. Derive expected "
                      "values independently. For ranges, calculate the last valid and first "
                      "invalid examples in the same units. For state changes, check preconditions, "
                      "failure and repeated cleanup. Inject faults only on the intended operation. "
                      "Wait for observable events instead of guessing a delay.")
-        elif kind != "docs":
-            task += " Check the acceptance list, boundaries, failure paths and callers."
+            if kind == "regression":
+                task += " Show the exact trigger, observable failure and a neighboring passing control."
+        elif kind != "refactor":
+            task += (" Preserve caller contracts. Check boundaries, ownership transfer and error "
+                     "propagation. Release each acquired resource once on partial failure.")
     if strategy == "focused":
         task += " Use supplied locations and examples. Identify missing facts precisely."
     else:

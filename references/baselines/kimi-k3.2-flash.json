@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "model": "kimi-k3.2-flash",
+  "fingerprint": "ac219518e3ea50c930b27de8bb20611c5445d6202f010fc498fd2ea61abe1d69",
+  "policy": "positive-output",
+  "groups": {
+    "S": {
+      "valid_pairs": 3,
+      "decision": "local",
+      "output_saving_pct": -7.512953367875648,
+      "extra_uncached_input_pct": 3.7435614422369388,
+      "total_output_saving_pct": -5.284015852047556
+    },
+    "M": {
+      "valid_pairs": 3,
+      "decision": "candidate",
+      "output_saving_pct": 15.548780487804878,
+      "extra_uncached_input_pct": 10.534709193245778,
+      "total_output_saving_pct": 12.395574621810793
+    },
+    "L": {
+      "valid_pairs": 3,
+      "decision": "candidate",
+      "output_saving_pct": 57.50421585160203,
+      "extra_uncached_input_pct": 0.767472240365774,
+      "total_output_saving_pct": 54.20251489080079
+    }
+  }
+}

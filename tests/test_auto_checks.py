@@ -130,6 +130,34 @@ class Test(unittest.TestCase):
         self.assertEqual(self.cmd("pending", "--compact")["pending"][0]["check"], "failed")
         self.assertEqual(self.src.read_text(), "prior\n")
 
+    def test_batch_deferred_and_explicit_skip_are_distinct(self):
+        rows = [dict(task="later", scope=["src/x.txt"], brief="first", check="deferred"),
+                dict(task="skip", scope=["new/deep.txt"], brief="new", check="none")]
+        result = self.cmd("run-batch", brief=json.dumps(rows))
+        self.assertEqual(result["checks_to_review"], ["later"])
+        runs = {r["task"]: r for r in self.cmd("pending", "--compact")["pending"]}
+        self.assertTrue(runs["later"]["recheck_recommended"])
+        self.assertNotIn("recheck_recommended", runs["skip"])
+        key = runs["later"]["id"]
+        self.cmd("recheck", key, exit=2)
+        self.cmd("recheck", key, "--check-argv", '["sh","-c","echo private; exit 1"]', exit=1)
+        self.assertNotIn("private", (self.store / "state/usage.jsonl").read_text())
+        self.assertTrue(self.cmd("inspect", key)["recheck_recommended"])
+        self.cmd("recheck", key, "--check-argv", '["true"]')
+        self.assertNotIn("recheck_recommended", self.cmd("inspect", key))
+        self.cmd("run", "--task", "bad", "--scope", "src/x.txt", "--check", "deferred",
+                 "--retry-on-check-failure", brief="first", exit=2)
+
+    def test_ordinary_recheck_records_only_on_request_and_keeps_failures_visible(self):
+        first = self.proposal("test_x.py", "assert True\n", "--check", "none")
+        key = first["id"]
+        self.assertFalse(self.cmd("recheck", key, "--check", "auto")["recorded"])
+        self.cmd("recheck", key, "--record", "--check-argv", '["false"]', exit=1)
+        self.assertTrue(self.cmd("inspect", key)["recheck_recommended"])
+        self.assertIsNone(self.cmd("inspect", key)["proposal_check"])
+        self.cmd("recheck", key, "--record", "--check", "auto")
+        self.assertNotIn("recheck_recommended", self.cmd("inspect", key))
+
     def test_markdown_local_links_and_twins(self):
         name = "README.md"
         twin = self.repo / "README_ZH.md"

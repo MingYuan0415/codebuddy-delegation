@@ -148,6 +148,10 @@ class Commands(unittest.TestCase):
         failed = self.run_one("stream-limit", exit=1)
         key = failed["id"]
         self.assertTrue(failed["resumable"])
+        check = self.cmd("recheck", key, "--check-argv", '["test","-s","src/x.txt"]', "--record")
+        self.assertTrue(check["draft"])
+        self.assertEqual(check["proposal_check"]["status"], "passed")
+        self.assertTrue(self.cmd("inspect", key, exit=1)["draft_only"])
         self.cmd("apply", key, "--reviewed", exit=2)
         self.cmd("run", "--retry", key, "--resume-draft", brief="fix", exit=2)
         self.cmd("review", key, "--review", "rework", "--verification", "skipped",
@@ -175,6 +179,7 @@ class Commands(unittest.TestCase):
             with self.subTest(reason=reason):
                 failed = self.run_one(reason, exit=1)
                 self.assertFalse(failed["resumable"])
+                self.cmd("recheck", failed["id"], "--check-argv", '["true"]', exit=2)
                 self.cmd("review", failed["id"], "--review", "rework", "--verification", "skipped")
                 self.cmd("run", "--retry", failed["id"], "--resume-draft", brief="fix", exit=2)
         self.assertEqual(self.src.read_text(), "prior\n")

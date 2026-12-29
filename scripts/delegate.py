@@ -30,6 +30,7 @@ from common import (
     BUDGETS,
     BUDGET_POLICIES,
     Busy,
+    KIMI,
     MODELS,
     ancestry,
     change_enabled,
@@ -69,6 +70,8 @@ def status(root, compact=False, at=None, kind=None, readonly=False):
             enabled=enabled,
             model=model,
             period=selection["period"],
+            evidence_source=advice["evidence_source"],
+            provisional=advice.get("provisional", False),
             evidence_model=advice.get("evidence_model"),
             routing=advice["by_group"],
             input_warning=advice.get("input_warning", []),
@@ -370,7 +373,7 @@ def run(root, args, instructions=None):
         raise ValueError("Supply the task on stdin")
     if args.wait < 0:
         raise ValueError("Expected nonnegative --wait seconds")
-    if args.retry_on_check_failure and (args.retry or args.check_argv or args.check == "none"):
+    if args.retry_on_check_failure and (args.retry or args.check_argv or args.check in ("none", "deferred")):
         raise ValueError("--retry-on-check-failure requires a new task with a built-in check")
     start = time.monotonic()
     while True:
@@ -405,7 +408,7 @@ def dispatch_once(root, args, instructions, start):
                 held.enter_context(coordination.chain_lock(root, args.retry))
             previous, scopes, contexts, budget = assignment(settings, args, root, reference_paths)
             spec = proposal_checks.specification(args, previous)
-            offline = proposal_checks.check_inputs(root, spec, scopes, contexts)
+            offline = proposal_checks.check_inputs(root, spec, scopes, contexts, args.kind)
             if not args.dry_run:
                 held.enter_context(
                     coordination.reserve(
@@ -439,17 +442,28 @@ def dispatch_once(root, args, instructions, start):
         work = folder / "work"
         strategy = args.strategy or (previous or {}).get("strategy", "standard")
         tools = dispatch.STRATEGIES[strategy]
+        automatic_example = []
+        if settings["model"] == KIMI and not selections:
+            automatic_example = dispatch.example(work, scopes, contexts)
+            selections = automatic_example
+            reference_paths.extend(name for name, _, _ in selections)
         references = dispatch.excerpts(work, selections)
         projection, limit, hints, inventory = dispatch.describe(
             work, instructions, references, args.kind, strategy, scopes,
             settings["max_turns"], args.max_turns,
         )
         settings["max_turns"] = limit
+        if automatic_example:
+            name, first, last = automatic_example[0]
+            projection["auto_reference"] = f"{name}:{first}-{last}"
         if args.dry_run:
             if spec["kind"] == "ninja":
                 plan = spec["plan"]
                 projection["offline_target"] = dict(name=plan["target"], units=len(plan["units"]),
-                                                    inputs=len(plan["inputs"]))
+                                                    inputs=len(plan["inputs"]), selector=spec["selector"],
+                                                    automatic=spec.get("automatic", False))
+            if spec["kind"] == "deferred":
+                hints.append("recheck_before_apply")
             return dict(dry_run=True, task=args.task, kind=args.kind or "other", strategy=strategy,
                         login_source=settings["login_source"], budgets=budget.limits,
                         model=settings["model"], scopes=scopes, contexts=contexts, projection=projection,
@@ -466,6 +480,7 @@ def dispatch_once(root, args, instructions, start):
             args.compact, scopes, contexts, instructions, tools, guidance, references
         )
         budget.folder = folder
+        budget.watch_model(settings["model"], limit)
         projected = patches.tree(folder / "previous") if (folder / "previous").is_dir() else meta["files"]
         budget.tracker = Tracker(projected, scopes)
         data = sandbox.execute(
@@ -624,6 +639,9 @@ def parser():
     check_options(start)
     replay = commands.add_parser("recheck", help="Check an unapplied proposal offline without another model call")
     replay.add_argument("id")
+    recording = replay.add_mutually_exclusive_group()
+    recording.add_argument("--record", action="store_true", help="Append an offline check observation")
+    recording.add_argument("--readonly", action="store_true", help="Skip recording even for deferred checks")
     check_options(replay)
     for name, default in BUDGETS.items():
         start.add_argument(
@@ -673,7 +691,7 @@ def parser():
     report.add_argument("--model", choices=MODELS)
     report.add_argument("--kind", type=dispatch.kind, choices=model_schedule.SUGGESTIONS)
     report.add_argument("--strategy", choices=dispatch.STRATEGIES)
-    report.add_argument("--group-by", help="Comma-separated model,kind,project,week,strategy,prompt")
+    report.add_argument("--group-by", help="Comma-separated model,kind,project,week,strategy,prompt,check")
     report.add_argument("--format", choices=["json", "markdown", "html"], default="json")
     report.add_argument("--project", help="Project root, or . for current project")
     report.add_argument("--thread", help="Limit to runs dispatched by this Codex thread")

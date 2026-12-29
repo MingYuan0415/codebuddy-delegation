@@ -74,6 +74,72 @@ target = "tests/test_sum.c"''').replace(
         self.cmd("apply", item["id"], "--reviewed", exit=2)
         self.assertEqual((self.repo / TEST).read_text(), SOURCE)
 
+    def test_unique_target_is_automatic_and_conflicts_are_visible_before_dispatch(self):
+        plan = self.cmd(*self.args[:-2], "--dry-run", brief="test")
+        self.assertEqual(plan["check"], "ninja")
+        self.assertEqual(plan["projection"]["offline_target"]["selector"], TARGET)
+        self.assertTrue(plan["projection"]["offline_target"]["automatic"])
+        self.assertIn("src/add.c", plan["check_contexts"])
+        result = self.cmd(*self.args[:-2], brief="test")
+        self.assertEqual(result["proposal_check"]["status"], "passed")
+        self.assertTrue(result["proposal_check"]["automatic"])
+        rows = [dict(task="auto", scope=[TEST], brief="test"),
+                dict(task="add", scope=["src/add.c"], brief="add")]
+        conflict = self.cmd("run-batch", "--dry-run", brief=json.dumps(rows), exit=2)
+        self.assertEqual(conflict["code"], "scope_conflict")
+        rows[0]["check"] = "deferred"
+        preview = self.cmd("run-batch", "--dry-run", brief=json.dumps(rows))
+        self.assertFalse(preview["plans"][0]["check_contexts"])
+
+    def test_ambiguous_or_unsupported_graph_falls_back_without_expanding_access(self):
+        ninja = self.build / "build.ninja"
+        for content in (NINJA + "build another: link test.o add.o\n",
+                        NINJA.replace("cc -I", "cc -DNDEBUG -I")):
+            ninja.write_text(content)
+            plan = self.cmd(*self.args[:-2], "--dry-run", brief="test")
+            self.assertEqual(plan["check"], "auto")
+            self.assertEqual(plan["check_contexts"], [])
+        ninja.write_text(NINJA)
+        (self.build / ".ninja_deps").unlink()
+        self.assertEqual(self.cmd(*self.args[:-2], "--dry-run", brief="test")["check"], "auto")
+
+    def test_deferred_target_check_is_recorded_without_approving_or_changing_the_snapshot(self):
+        first = self.cmd(*self.args[:-2], "--check", "deferred", brief="test")
+        key = first["id"]
+        self.assertTrue(first["proposal_check"]["recheck_recommended"])
+        self.assertFalse(first.get("check_contexts"))
+        folder = Path(first["log"])
+        spec = (folder / "check.json").read_bytes()
+        self.cli.write_text("#!/bin/sh\nexit 1\n")
+        self.assertTrue(self.cmd("wait", key, "--compact")["pending"][0]["recheck_recommended"])
+        self.assertTrue(self.cmd("inspect", key)["recheck_recommended"])
+        self.assertFalse(self.cmd("recheck", key, "--readonly")["recorded"])
+        self.assertNotIn("recheck_result", self.cmd("inspect", key))
+        failed = self.cmd("recheck", key, "--check", "c-test", exit=1)
+        self.assertTrue(failed["recorded"])
+        self.assertTrue(self.cmd("inspect", key)["recheck_recommended"])
+        result = self.cmd("recheck", key)
+        self.assertTrue(result["recorded"])
+        self.assertEqual(result["proposal_check"]["kind"], "ninja")
+        self.assertEqual((folder / "check.json").read_bytes(), spec)
+        view = self.cmd("inspect", key)
+        self.assertEqual(view["proposal_check"]["status"], "deferred")
+        self.assertEqual(view["recheck_result"]["status"], "passed")
+        self.assertNotIn("recheck_recommended", view)
+        todo = self.cmd("pending", "--compact")["pending"][0]
+        self.assertEqual(todo["action"], "review")
+        self.assertEqual(todo["check"], "passed")
+        self.assertNotIn("recheck_recommended", todo)
+        self.cmd("apply", key, exit=2)
+        data = self.cmd("stats", "--tasks", "--group-by", "prompt,kind,check", "--compact")
+        self.assertEqual(data["attempts"], 1)
+        self.assertEqual(data["groups"][0]["by"]["check"], "deferred")
+        checks = data["tasks"]["checks"]
+        self.assertEqual(checks["deferred"], dict(requested=1, completed=1, passed=1, completion_rate=1))
+        self.assertEqual(checks["execution_rate"], 0)
+        self.assertEqual(checks["coverage_rate"], 1)
+        self.assertEqual(self.repo.joinpath(TEST).read_text(), SOURCE)
+
     def test_executable_assertion_and_retry_cover_the_candidate(self):
         self.configure(SOURCE.replace("43", "44"))
         item = self.cmd(*self.args, brief="test")
@@ -116,7 +182,7 @@ target = "tests/test_sum.c"''').replace(
         self.assertEqual(result["cause"], "missing_header")
 
     def test_recheck_uses_ready_target_without_changing_review_or_incurring_an_attempt(self):
-        first = self.cmd(*self.args[:-2], brief="test")
+        first = self.cmd(*self.args[:-2], "--check", "c-test", brief="test")
         self.assertEqual(first["proposal_check"]["cause"], "missing_header")
         folder = Path(first["log"])
         ledger = self.store / "state/usage.jsonl"

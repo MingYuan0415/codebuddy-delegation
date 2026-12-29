@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 import subprocess
+from itertools import islice
 from pathlib import Path
 
 import patches
@@ -130,6 +131,59 @@ def headers(root, objects, dependencies):
                             pending.add((path, dirs))
                         break
     return sorted(inputs)
+
+
+def build_directories(root):
+    """Look only in conventional native test locations, never crawl a checkout."""
+    for name in ("build", "build/host", "build-host", "tests/build"):
+        yield root / name
+    host = root / "build/agent/host"
+    if host.resolve() == host and host.is_dir():
+        variants = list(islice(host.glob("*/none"), 33))
+        if len(variants) > 32:
+            raise ValueError("Too many host builds to select a target automatically")
+        yield from variants
+
+
+def outputs(directory, name):
+    lines = query(directory, "query", name)
+    if "  outputs:" not in lines:
+        return []
+    return [line[4:] for line in lines[lines.index("  outputs:") + 1:]
+            if line.startswith("    ")]
+
+
+def discover(root, source):
+    """Find a unique direct executable from a host-selected test, before dispatch."""
+    path = root / source
+    if not path.is_file() or path.resolve() != path:
+        return None
+    matches = set()
+    for directory in build_directories(root):
+        if directory.resolve() != directory or any(
+            (directory / file).is_symlink() or not (directory / file).is_file()
+            for file in ("build.ninja", ".ninja_deps")
+        ):
+            continue
+        for name in (str(path), os.path.relpath(path, directory)):
+            try:
+                objects = outputs(directory, name)
+            except ValueError:  # This spelling isn't present in this graph.
+                continue
+            for obj in objects:
+                if not obj.endswith(".o") or obj.startswith("-"):
+                    continue
+                for target in outputs(directory, obj):
+                    if TARGET.fullmatch(target):
+                        matches.add(f"{directory.relative_to(root)}:{target}")
+                        if len(matches) > 1:
+                            return None
+    if matches:
+        selector = matches.pop()
+        recipe = plan(root, selector)
+        if any(unit["source"] == source for unit in recipe["units"]):
+            return dict(kind="ninja", selector=selector, plan=recipe, automatic=True)
+    return None
 
 
 def plan(root, selector):

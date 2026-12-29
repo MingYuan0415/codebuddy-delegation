@@ -98,5 +98,5 @@ def run(root, args, parser, dispatch):
             raise
     errors = [result["task"] for result in results if result.get("issues")]
     checks = [row["task"] for row in results if row.get("proposal_check", {}).get("status")
-              in ("failed", "timeout", "unavailable", "skipped")]
+              in ("failed", "timeout", "unavailable", "skipped", "deferred")]
     return dict(runs=results, issues=errors, checks_to_review=checks)

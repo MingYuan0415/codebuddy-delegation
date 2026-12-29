@@ -409,6 +409,19 @@ def applicable(item):
     )
 
 
+def check_followup(item):
+    """An offline observation never changes the original proposal or review."""
+    original = item.get("proposal_check") or {}
+    latest = item.get("recheck_result")
+    fields = dict(recheck_result=latest) if latest else {}
+    if not item.get("applied") and (applicable(item) or resumable(item)):
+        if (latest or original).get("status") in ("deferred", "unavailable", "timeout", "failed"):
+            fields["recheck_recommended"] = True
+        if resumable(item):
+            fields["draft_only"] = True
+    return fields
+
+
 def inspect(item, args):
     delta = args.since_parent
     folder, _, data = verified(item, delta)
@@ -424,6 +437,7 @@ def inspect(item, args):
     return dict(id=item["id"], view="delta" if delta else "full",
                 paths=[path] if path else paths, issues=item["issues"],
                 proposal_check=item.get("proposal_check"), resumable=resumable(item),
+                **check_followup(item),
                 signals=item.get("progress", {}).get("signals", {}),
                 **{"stat" if args.stat else "diff": data.decode("utf-8")})
 

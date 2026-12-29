@@ -19,6 +19,8 @@ from common import (
     STATE,
     TOKENS,
     ancestry,
+    digest,
+    dump,
     folder_for,
     history,
     project,
@@ -59,6 +61,13 @@ def metadata(item):
         observed = item["progress"] if "progress" in item else progress.read(folder)
         result = dict(item, progress=progress.classify_legacy(folder, observed, item.get("scopes")))
         check = item.get("proposal_check") or {}
+        if "check_mode" not in item and item.get("check_digest") and not check:
+            try:
+                spec = read_json(folder / "check.json")
+                if digest(dump(spec).encode()) == item["check_digest"]:
+                    result["check_mode"] = spec["kind"]
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
         if (check.get("status") in ("failed", "unavailable") and "cause" not in check
                 and check.get("kind") != "argv"):
             try:
@@ -163,76 +172,81 @@ def tool_timing(active, event):
             active["tools"].append((opened[0], stamp, response, active["responses"][response]))
 
 
-def turns(path):
+def segment_lines(paths):
+    for path in paths:
+        with path.open(encoding="utf8") as stream:
+            yield from stream
+
+
+def turns(path, *continuations):
     # This is a best-effort reader of the installed CLI's local event format.
     # Only consume event metadata. Never persist lines or return message text.
     active = None
     last = None
     gap = False
-    with path.open(encoding="utf8") as f:
-        for raw in f:
-            if not any(tag in raw for tag in ('"event_msg"', '"token_usage_record"',
-                                             '"custom_tool_call', '"function_call')):
-                continue
-            event = json.loads(raw)
-            if active and event.get("type") == "response_item":
-                tool_timing(active, event)
-                continue
-            if event.get("type") == "token_usage_record":
-                p = event["payload"]
-                if active and active["id"] == p.get("turn_id"):
-                    key = p.get("response_id")
-                    usage = codex_usage(p.get("usage"))
-                    if not isinstance(key, str) or not key or usage is None:
-                        active["invalid"] = True
-                    elif active["responses"].setdefault(key, usage) != usage:
-                        active["invalid"] = True
-                    else:
-                        for _, responses in active["open_tools"].values():
-                            responses.add(key)
-                continue
-            if event.get("type") != "event_msg":
-                continue
+    for raw in segment_lines((path, *continuations)):
+        if not any(tag in raw for tag in ('"event_msg"', '"token_usage_record"',
+                                         '"custom_tool_call', '"function_call')):
+            continue
+        event = json.loads(raw)
+        if active and event.get("type") == "response_item":
+            tool_timing(active, event)
+            continue
+        if event.get("type") == "token_usage_record":
             p = event["payload"]
-            kind = p.get("type")
-            if kind not in ("task_started", "task_complete", "token_count", "turn_aborted"):
+            if active and active["id"] == p.get("turn_id"):
+                key = p.get("response_id")
+                usage = codex_usage(p.get("usage"))
+                if not isinstance(key, str) or not key or usage is None:
+                    active["invalid"] = True
+                elif active["responses"].setdefault(key, usage) != usage:
+                    active["invalid"] = True
+                else:
+                    for _, responses in active["open_tools"].values():
+                        responses.add(key)
+            continue
+        if event.get("type") != "event_msg":
+            continue
+        p = event["payload"]
+        kind = p.get("type")
+        if kind not in ("task_started", "task_complete", "token_count", "turn_aborted"):
+            continue
+        stamp = datetime.fromisoformat(event["timestamp"].replace("Z", "+00:00")).timestamp()
+        if kind == "task_started":
+            active = dict(
+                id=p.get("turn_id"),
+                start=stamp,
+                before=last,
+                invalid=active is not None,
+                gap=gap,
+                responses={},
+                open_tools={},
+                tools=[],
+                count=0,
+            )
+        elif kind == "token_count":
+            info = p.get("info") or {}
+            if not info:
                 continue
-            stamp = datetime.fromisoformat(event["timestamp"].replace("Z", "+00:00")).timestamp()
-            if kind == "task_started":
-                active = dict(
-                    id=p.get("turn_id"),
-                    start=stamp,
-                    before=last,
-                    invalid=active is not None,
-                    gap=gap,
-                    responses={},
-                    open_tools={},
-                    tools=[],
-                    count=0,
-                )
-            elif kind == "token_count":
-                info = p.get("info") or {}
-                if not info:
-                    continue
-                now = codex_usage(info.get("total_token_usage"))
-                if active:
-                    if now is None or (last and any(now[k] < last[k] for k in now)):
+            now = codex_usage(info.get("total_token_usage"))
+            if active:
+                if now is None or (last and any(now[k] < last[k] for k in now)):
+                    active["invalid"] = True
+                if now and last is None and not active["responses"]:
+                    # First turn must start at zero, not midway through a compacted log.
+                    if now != codex_usage(info.get("last_token_usage")):
                         active["invalid"] = True
-                    if now and last is None and not active["responses"]:
-                        # First turn must start at zero, not midway through a compacted log.
-                        if now != codex_usage(info.get("last_token_usage")):
-                            active["invalid"] = True
-                    active["count"] += 1
-                last = now
-                gap = now is None
-            elif active:
-                if active["id"] and p.get("turn_id") == active["id"] and not active["invalid"]:
-                    usage = turn_usage(active, last)
-                    if usage is not None:
-                        yield Turn(active["id"], active["start"], stamp, usage,
-                                   kind == "turn_aborted", tuple(active["tools"]))
-                gap = not active["count"] or last is None
-                active = None
+                active["count"] += 1
+            last = now
+            gap = now is None
+        elif active:
+            if active["id"] and p.get("turn_id") == active["id"] and not active["invalid"]:
+                usage = turn_usage(active, last)
+                if usage is not None:
+                    yield Turn(active["id"], active["start"], stamp, usage,
+                               kind == "turn_aborted", tuple(active["tools"]))
+            gap = not active["count"] or last is None
+            active = None
 
 
 def turn_usage(active, last):
@@ -260,17 +274,31 @@ def thread_turns(thread):
     files = [
         p
         for d in ("sessions", "archived_sessions")
-        for p in (home / d).rglob(f"*-{thread}.jsonl")
+        for p in (home / d).rglob(f"*-{thread}*.jsonl")
         if p.is_file() and not p.is_symlink()
+        and re.search(rf"-{thread}(?:_[0-9a-fA-F-]{{32,36}})?\.jsonl$", p.name)
     ]
-    records = []
-    if len(files) == 1:
+    original = [p for p in files if p.name.endswith(f"-{thread}.jsonl")]
+    if len(original) != 1:
+        return []
+    # Continuations carry forward the original cumulative usage counter.
+    segments = []
+    for path in sorted(set(files) - set(original), key=lambda p: p.name):
         try:
-            records.extend(turns(files[0]))
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            # A live log can end in an unfinished event. Retain closed turns.
-            pass
-    return records
+            with path.open(encoding="utf8") as stream:
+                first = json.loads(stream.readline())
+            if first["type"] == "session_meta" and first["payload"]["id"] == thread:
+                segments.append(path)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    records = []
+    try:
+        records.extend(turns(original[0], *segments))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        # A live log can end in an unfinished event. Retain closed turns.
+        pass
+    counts = Counter(turn.key for turn in records)
+    return [turn for turn in records if counts[turn.key] == 1]
 
 
 def matching_turns(records, start, end, explicit):
@@ -288,7 +316,7 @@ def matching_turns(records, start, end, explicit):
     return ([first] if first.aborted else []), False
 
 
-def codex_totals(items, selected_thread=None):
+def codex_totals(items, selected_thread=None, details=()):
     # Match explicit activity only. An unrelated turn between a run and its
     # approval must not be charged to the assignment.
     by_thread = defaultdict(list)
@@ -308,6 +336,8 @@ def codex_totals(items, selected_thread=None):
     completed = set()
     missing_events = 0
     review_calls = {}
+    by_run = defaultdict(set)
+    event_counts, matched_counts = Counter(), Counter()
     review_events = matched_events = 0
     for thread, activities in by_thread.items():
         records = thread_turns(thread)
@@ -317,11 +347,14 @@ def codex_totals(items, selected_thread=None):
             found, covered = matching_turns(records, start, end, explicit)
             if action in ("apply", "review"):
                 review_events += 1
+                event_counts[run_id] += 1
                 hits = {(thread, turn.key, response): counts
                         for turn in found if not turn.aborted
                         for left, right, response, counts in turn.tools if left <= start <= right}
                 if len(hits) == 1:
                     matched_events += 1
+                    matched_counts[run_id] += 1
+                    by_run[run_id].update(hits)
                     review_calls.update(hits)
             if not covered:
                 unknown.add(run_id)
@@ -348,6 +381,21 @@ def codex_totals(items, selected_thread=None):
     review_usage = Counter()
     for usage in review_calls.values():
         review_usage.update(usage)
+    # A batch response may span several chains. Count it only in the global
+    # total, with a shared count on each chain instead of inventing a split.
+    per_chain = [set().union(*(by_run[run] for run in d["runs"])) for d in details]
+    owners = Counter(key for keys in per_chain for key in keys)
+    for chain, keys in zip(details, per_chain):
+        exclusive = Counter()
+        for key in keys:
+            if owners[key] == 1:
+                exclusive.update(review_calls[key])
+        chain["review_responses"] = dict(
+            events=sum(event_counts[run] for run in chain["runs"]),
+            matched_events=sum(matched_counts[run] for run in chain["runs"]),
+            responses=len(keys), shared=sum(owners[k] > 1 for k in keys),
+            exclusive_usage=dict(exclusive) or None,
+        )
     return dict(
         complete=not unknown and not partial,
         matched_turns=len(matched) - partial_count,
@@ -421,7 +469,14 @@ def totals(items):
 
 
 def check_rates(details):
-    enabled = [d for d in details if any(d["checks"])]
+    executed = {"passed", "failed", "timeout"}
+    enabled = [d for d in details if any(mode not in ("unknown", "none", "deferred")
+                                       for mode in d["check_modes"])]
+    ran = sum(any(s in executed for s in d["checks"]) for d in details)
+    covered = sum(any(s in executed for s in d["checks"] + d["rechecks"]) for d in details)
+    deferred = [status for d in details for initial, status in zip(d["checks"], d["rechecks"])
+                if initial == "deferred"]
+    completed = sum(s in executed for s in deferred)
     first = [d["checks"][0] for d in enabled]
     retry = [d["checks"][-1] for d in enabled if d["attempts"] > 1]
 
@@ -436,9 +491,17 @@ def check_rates(details):
     return dict(
         enabled=len(enabled),
         rate=ratio(len(enabled), len(details)),
+        executed=ran,
+        execution_rate=ratio(ran, len(details)),
+        covered_after_recheck=covered,
+        coverage_rate=ratio(covered, len(details)),
+        modes=Counter(mode for d in details for mode in d["check_modes"]),
+        deferred=dict(requested=len(deferred), completed=completed, passed=deferred.count("passed"),
+                      completion_rate=ratio(completed, len(deferred))),
+        rechecks=Counter(s for d in details for s in d["rechecks"] if s),
         first=result(first),
         retry=result(retry),
-        statuses=Counter(s for d in enabled for s in d["checks"] if s),
+        statuses=Counter(s for d in details for s in d["checks"] if s),
         causes=Counter(cause for d in enabled for cause in d["check_causes"]),
         automatic_retries=sum(d["check_retries"] for d in enabled),
     )
@@ -511,6 +574,8 @@ def chain_cost(steps, final_pass):
 
 
 def dimension(item, key):
+    if key == "check":
+        return item.get("check_mode") or (item.get("proposal_check") or {}).get("kind") or "unknown"
     if key == "strategy":
         return item.get("strategy", "standard")
     return item.get("prompt_version", "legacy")
@@ -590,6 +655,11 @@ def task_summary(details):
     comparable = [d for d in full if d.get("retained_bytes") is not None
                   and d.get("brief_bytes") is not None]
     priced = [d for d in decided if d.get("credits") is not None]
+    # A worker retry and a local repair can have unrelated causes.
+    fixes = [{reason for event in d["corrections"] if event["codex_fix"] for reason in event["reasons"]}
+             for d in full if d["codex_fix"]]
+    style_only = sum(r == {"style"} for r in fixes)
+    functional_fixes = sum(bool(r & {"correctness", "test"}) for r in fixes)
     return dict(
         count=len(details),
         grades=Counter(d["grade"] or "unknown" for d in decided),
@@ -612,6 +682,8 @@ def task_summary(details):
         first_pass_rate=ratio(sum(d["first_pass"] for d in decided), len(decided)),
         final_pass_rate=ratio(sum(d["final_pass"] is True for d in decided), len(decided)),
         codex_fix_rate=ratio(sum(d["codex_fix"] for d in full), len(full)),
+        fix_types=dict(style_only=style_only, functional=functional_fixes,
+                       other=len(fixes) - style_only - functional_fixes),
         rework_rate=ratio(sum(d["attempts"] > 1 for d in full), len(full)),
         correction_events=len(events),
         reasons=reasons,
@@ -655,7 +727,7 @@ def tasks(items, records):
                 **chain_cost(steps, final_pass),
                 **{key: dimension(steps[0], key)
                    if len({dimension(s, key) for s in steps}) == 1 else "mixed"
-                   for key in ("strategy", "prompt")},
+                   for key in ("strategy", "prompt", "check")},
                 model=chain_model(steps),
                 project=latest.get("project"),
                 kind=latest.get("kind", "other"),
@@ -665,6 +737,8 @@ def tasks(items, records):
                 duration_ms=sum(s.get("duration_ms", 0) for s in steps),
                 usage=totals(steps) if all(checked_usage(s.get("usage")) for s in steps) else None,
                 checks=[s.get("proposal_check", {}).get("status") for s in steps],
+                check_modes=[dimension(s, "check") for s in steps],
+                rechecks=[s.get("recheck_result", {}).get("status") for s in steps],
                 check_causes=[s["proposal_check"]["cause"] for s in steps
                               if s.get("proposal_check", {}).get("cause")],
                 check_retries=sum(bool(s.get("check_retry")) for s in steps),
@@ -697,6 +771,7 @@ def group_by(items, details, columns):
             model=observed_model(item),
             strategy=dimension(item, "strategy"),
             prompt=dimension(item, "prompt"),
+            check=dimension(item, "check"),
             kind=item.get("kind", "other"),
             week=week(item["time"]),
         )
@@ -733,6 +808,8 @@ def compact_tasks(tasks):
         "first_pass",
         "final_pass",
         "codex_fixes",
+        "codex_fix_rate",
+        "fix_types",
         "decided",
         "reworked",
         "functional_pass",
@@ -754,7 +831,7 @@ def compact_tasks(tasks):
         summary["retention"] = {
             k: latest[k] for k in ("samples", "file_rate", "addition_rate", "deletion_rate")
         }
-    if tasks["checks"]["enabled"]:
+    if tasks["checks"]["modes"]:
         summary["checks"] = tasks["checks"]
     return summary
 
@@ -825,8 +902,9 @@ def stats(args):
     if formatted and grouping is None:
         grouping = "model,kind"
     columns = [] if grouping is None else [key.strip() for key in grouping.split(",")]
-    if set(columns) - {"project", "kind", "model", "week", "strategy", "prompt"} or len(columns) != len(set(columns)):
-        raise ValueError("Use each --group-by field once: project, kind, model, week, strategy, prompt")
+    if (set(columns) - {"project", "kind", "model", "week", "strategy", "prompt", "check"}
+            or len(columns) != len(set(columns))):
+        raise ValueError("Use each --group-by field once: project, kind, model, week, strategy, prompt, check")
     kind = getattr(args, "kind", None)
     strategy = getattr(args, "strategy", None)
     selected = args.project
@@ -933,13 +1011,16 @@ def stats(args):
                         "progress",
                         "queue_ms",
                         "proposal_check",
+                        "check_mode",
+                        "recheck_result",
                         "duration_ms",
                     )
                 }
                 for item in attempts
             ]
     if args.codex:
-        result["codex"] = codex_totals(attempts, getattr(args, "thread", None))
+        result["codex"] = codex_totals(attempts, getattr(args, "thread", None),
+                                       result.get("tasks", {}).get("details", ()))
         if "tasks" in result and not getattr(args, "compact", False):
             for task in result["tasks"]["details"]:
                 task["codex_turns"] = [

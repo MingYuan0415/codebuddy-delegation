@@ -15,9 +15,9 @@ import host_c
 import patches
 import sandbox
 from common import (digest, dump, folder_for, history, lookup, payload_lock, project_lock,
-                    read_json, write_json)
+                    read_json, record, write_json)
 
-CHECKS = ("auto", "none", "python-unittest", "python-syntax", "c-syntax", "c-test", "markdown")
+CHECKS = ("auto", "none", "deferred", "python-unittest", "python-syntax", "c-syntax", "c-test", "markdown")
 RUNNER = Path(__file__).with_name("check_runner.py")
 PACKAGE_ROOT = "/opt/check-packages"
 
@@ -41,6 +41,13 @@ def package_mounts(names):
     return mounts
 
 
+def test_paths(kind, paths):
+    return kind in ("test", "regression", "mock") or all(
+        "tests" in Path(p).parts or Path(p).name.startswith("test_") or Path(p).stem.endswith("_test")
+        for p in paths
+    )
+
+
 def selected(spec, folder, item):
     """Resolve the recipe anew on every attempt, from verified changed paths."""
     mode = spec["kind"]
@@ -55,10 +62,7 @@ def selected(spec, folder, item):
         payload = dict(units=plan["units"], link=plan["link"])
         return dict(spec, builtin=True, argv=["/usr/bin/python3", "-I", "-B", "-c",
                                             RUNNER.read_text(), mode, dump(payload)])
-    tests = item["kind"] in ("test", "regression") or all(
-        "tests" in Path(p).parts or Path(p).name.startswith("test_") or Path(p).stem.endswith("_test")
-        for p in item["paths"]
-    )
+    tests = test_paths(item["kind"], item["paths"])
     extensions = {
         "auto": {".py", ".md", ".c"} if tests else {".py", ".md"},
         "python-unittest": {".py"}, "python-syntax": {".py"},
@@ -101,21 +105,35 @@ def specification(args, previous):
         spec["packages"] = sorted(set(args.check_package))
     if args.check_context:
         spec["contexts"] = sorted(set(map(patches.path_name, args.check_context)))
-    if spec["kind"] == "none" and (spec.get("packages") or spec.get("contexts")):
-        raise ValueError("Check inputs need an enabled proposal check")
+    if args.command == "recheck" and spec["kind"] == "deferred" and not args.check:
+        spec["kind"] = "auto"
+    if spec["kind"] in ("none", "deferred"):
+        if args.command == "recheck":
+            raise ValueError("Select --check auto or an explicit offline recipe for recheck")
+        if spec.get("packages") or spec.get("contexts"):
+            raise ValueError("Check inputs need an enabled proposal check")
     if spec.get("packages"):
         package_mounts(spec["packages"])
     spec["timeout"] = args.check_timeout or spec.get("timeout", 60)
     return spec
 
 
-def check_inputs(root, spec, scopes, contexts):
+def check_inputs(root, spec, scopes, contexts, kind=None):
     """Reserve only dependencies outside the model projection for a target check."""
     offline = list(spec.get("contexts", []))
     if any(coordination.overlaps(a, b) for a in offline for b in scopes + contexts):
         raise ValueError("Check-only inputs must be separate from the model projection")
+    discovered = None
+    if (spec["kind"] == "auto" and not offline and len(scopes) == 1
+            and scopes[0].endswith(".c") and test_paths(kind, scopes)):
+        try:
+            discovered = host_c.discover(root, scopes[0])
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass  # Missing, stale or unsupported metadata leaves the built-in check in place.
+        if discovered:
+            spec.update(discovered)
     if spec["kind"] == "ninja":
-        plan = host_c.plan(root, spec["selector"])
+        plan = discovered["plan"] if discovered else host_c.plan(root, spec["selector"])
         if "plan" in spec and plan != spec["plan"]:
             raise ValueError("Ninja recipe changed. Select the intended target again")
         if not any(patches.covered(path, scopes) for path in plan["inputs"]):
@@ -127,35 +145,49 @@ def check_inputs(root, spec, scopes, contexts):
 
 
 def recheck(root, args):
-    """Test a verified proposal with current fixtures without changing the retained evidence."""
+    """Keep the original check and approval independent from a later offline observation."""
     with ExitStack() as held:
         trial = Path(held.enter_context(tempfile.TemporaryDirectory()))
         with project_lock(root, readonly=True):
             item = lookup(root, args.id, history(readonly=True))
-            if item.get("applied") or not patches.applicable(item):
-                raise ValueError("Expected an unapplied clean proposal")
+            draft = patches.resumable(item)
+            if item.get("applied") or not (patches.applicable(item) or draft):
+                raise ValueError("Expected an unapplied clean proposal or verified turn-limit draft")
+            save = not args.readonly and (args.record or item.get("check_mode") == "deferred")
+            if save:
+                held.enter_context(coordination.chain_lock(root, args.id))
+                records = history(readonly=True)
+                item = lookup(root, args.id, records)
+                if any(r.get("parent") == args.id for r in records.values()):
+                    raise ValueError("Record a recheck only on the latest attempt")
             held.enter_context(payload_lock(folder_for(args.id)))
             folder, meta, _ = patches.verified(item)
             patches.check_originals(root, meta, item["paths"])
             spec = specification(args, item)
-            offline = check_inputs(root, spec, item["scopes"], item["contexts"])
+            offline = check_inputs(root, spec, item["scopes"], item["contexts"], item["kind"])
             coordination.check_conflicts(coordination.active(root, readonly=True), [],
                                          item["scopes"] + item["contexts"] + offline)
             extra = patches.capture(root, trial / "check-inputs", [], offline) if offline else None
         shutil.copytree(folder / "work", trial / "work")
-        result = check(trial, item, spec, extra)
+        result = check(trial, item, spec, extra, draft=draft)
         if not result:
             raise ValueError("No matching check. Supply an explicit recipe")
         patches.check_originals(root, meta, item["paths"])
         if extra:
             patches.check_originals(root, extra, [])
-        outcome = dict(id=args.id, recorded=False, proposal_check=result,
+        outcome = dict(id=args.id, recorded=save, proposal_check=result, draft=draft,
                        recheck_failed=result["status"] != "passed")
         if item.get("check_contexts"):
             try:
                 patches.check_inputs(root, folder, meta, item)
             except (OSError, ValueError) as error:
                 outcome["apply_blocked"] = str(error)
+        if save:
+            observation = {k: result[k] for k in ("kind", "status", "duration_ms", "cause", "performed")
+                           if k in result}
+            if "apply_blocked" in outcome:
+                observation["apply_blocked"] = True
+            record(dict(id=args.id, event="recheck", event_time=time.time(), recheck_result=observation))
         return outcome
 
 
@@ -238,16 +270,21 @@ def diagnosis(status, text, paths):
     return result
 
 
-def check(folder, item, spec, extra=None):
+def check(folder, item, spec, extra=None, *, draft=False):
     if not spec:
         return None
     write_json(folder / "check.json", spec)
     item["check_digest"] = digest(dump(spec).encode())
-    if spec["kind"] == "none" or (spec["kind"] == "auto" and not patches.applicable(item)):
+    item["check_mode"] = spec["kind"]
+    eligible = patches.applicable(item) or (draft and patches.resumable(item))
+    if spec["kind"] == "deferred" and eligible:
+        item["proposal_check"] = dict(kind="deferred", status="deferred")
+        return dict(item["proposal_check"], recheck_recommended=True)
+    if spec["kind"] == "none" or (spec["kind"] == "auto" and not eligible):
         return None
     started = time.monotonic()
     status, summary = "skipped", ""
-    if patches.applicable(item):
+    if eligible:
         try:
             _, meta, _ = patches.verified(item)
             recipe = selected(spec, folder, item)
@@ -264,6 +301,8 @@ def check(folder, item, spec, extra=None):
     if spec["kind"] == "ninja":
         plan = spec["plan"]
         result.update(target=plan["target"], units=len(plan["units"]), inputs=len(plan["inputs"]))
+        if spec.get("automatic"):
+            result["automatic"] = True
     if spec["kind"] != "argv":
         result.update(diagnosis(status, summary, item["paths"]))
     if summary and status == "passed":

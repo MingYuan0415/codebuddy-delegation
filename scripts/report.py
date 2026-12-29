@@ -486,6 +486,13 @@ def historical_tables(data):
         rows,
     )
     checks = tasks["checks"]
+    deferred = checks["deferred"]
+    yield (
+        "检查覆盖与补检",
+        ["实际执行率", "含补检覆盖率", "暂缓次数", "已补检", "补检通过", "补检完成率"],
+        [[rate(checks["execution_rate"]), rate(checks["coverage_rate"]), deferred["requested"],
+          deferred["completed"], deferred["passed"], rate(deferred["completion_rate"])]],
+    )
     if checks["statuses"]:
         yield (
             "隔离检查执行结果",
@@ -561,7 +568,7 @@ def historical_tables(data):
             )
         labels = {
             "model": "模型", "kind": "类型", "project": "项目", "week": "周一日期",
-            "strategy": "策略", "prompt": "提示词版本",
+            "strategy": "策略", "prompt": "提示词版本", "check": "检查方式",
         }
         headers = [labels[k] for k in columns]
         yield (
@@ -581,6 +588,14 @@ def historical_tables(data):
         )
         if key == "groups":
             yield (
+                "分组修正与检查",
+                headers + ["首次通过率", "本地修正率", "仅风格", "功能或测试", "其他", "含补检覆盖率"],
+                [[*g["by"].values(), rate(g["tasks"]["first_pass_rate"]),
+                  rate(g["tasks"]["codex_fix_rate"]), g["tasks"]["fix_types"]["style_only"],
+                  g["tasks"]["fix_types"]["functional"], g["tasks"]["fix_types"]["other"],
+                  rate(g["tasks"]["checks"]["coverage_rate"])] for g in groups],
+            )
+            yield (
                 "分组成本与保留率",
                 headers + ["计价样本", "每个通过任务 Credits", "未通过占比", "保留新增", "每百行保留新增 Credits"],
                 [[*g["by"].values(), g["tasks"]["priced_chains"],
@@ -599,6 +614,15 @@ def historical_tables(data):
             if reasons:
                 yield "分组修正原因", headers + ["原因", "审核事件", "涉及任务"], reasons
     if tasks.get("details"):
+        if "codex" in data:
+            yield (
+                "任务链应用与审核响应（共享响应只计入总量）",
+                ["任务", "本地修正", "匹配事件", "共享响应", "独占未缓存输入", "独占输出"],
+                [[d["task"], "是" if d["codex_fix"] else "否", r["matched_events"], r["shared"],
+                  num((r["exclusive_usage"] or {}).get("uncached_input")),
+                  num((r["exclusive_usage"] or {}).get("output_tokens"))]
+                 for d in tasks["details"] for r in [d["review_responses"]]],
+            )
         yield (
             "任务明细",
             ["任务", "模型", "类型", "执行", "累计秒", "审核", "验证", "等级", "Credits", "修正原因"],

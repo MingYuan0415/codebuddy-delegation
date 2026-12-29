@@ -79,7 +79,7 @@ class Schedule(unittest.TestCase):
                         id=folder.name,
                         manifest=manifest,
                         completed=18,
-                        groups={k: {"decision": decision} for k in "SML"},
+                        groups={k: {"decision": decision, "valid_pairs": 3} for k in "SML"},
                     ),
                 )
 

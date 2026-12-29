@@ -1,6 +1,7 @@
 """Paired, single-turn experiments. The independent judge never uses a model."""
 
 import json
+import math
 import os
 import re
 import shutil
@@ -37,6 +38,7 @@ from metrics import codex_usage
 from report import write_html
 
 HERE = Path(__file__).resolve().parent
+BASELINES = HERE.parent / "references" / "baselines"
 DELEGATE = HERE / "delegate.py"
 ORDER = ("S1", "M1", "L1", "S2", "M2", "L2", "S3", "M3", "L3")
 COMMON = """Complete this self-contained coding exercise in the current directory.
@@ -645,54 +647,94 @@ def recheck(folder, manifest):
     return checks
 
 
+def recommendations(model, groups, policy, **source):
+    if policy not in (POLICY, STRICT):
+        raise ValueError("Unknown comparison policy")
+    decisions = {}
+    for key in "SML":
+        decision = groups[key]["decision"]
+        if decision not in ("candidate", "local", "quality_failed", "insufficient"):
+            raise ValueError("Unknown group decision")
+        if decision == "candidate" and groups[key].get("valid_pairs") != 3:
+            raise ValueError("Incomplete candidate group")
+        decisions[key] = "candidate" if decision == "candidate" else "local"
+    eligible = [k for k in decisions if decisions[k] == "candidate"]
+    return dict(
+        by_group=decisions, evidence_model=model, policy=policy, **source,
+        input_warning=[k for k in eligible if groups[k].get("input_warning")],
+        total_warning=[k for k in eligible if groups[k].get("total_output_saving_pct", 1) <= 0],
+    )
+
+
+def bundled_advice(model):
+    """Only accept the aggregate schema for the current fixtures and policy."""
+    try:
+        data = read_json(BASELINES / (model + ".json"))
+        if (data["schema"] != 1 or data["model"] != model or data["policy"] != POLICY
+                or data["fingerprint"] != freeze()):
+            return None
+        groups = data["groups"]
+        for key in "SML":
+            row = groups[key]
+            if row["valid_pairs"] != 3:
+                return None
+            for field in ("output_saving_pct", "extra_uncached_input_pct", "total_output_saving_pct"):
+                if type(row[field]) not in (int, float) or not math.isfinite(row[field]):
+                    return None
+            expected = "candidate" if row["output_saving_pct"] > 0 else "local"
+            if row["decision"] != expected:
+                return None
+            row["input_warning"] = row["extra_uncached_input_pct"] > 15
+        return recommendations(model, groups, POLICY, evidence_source="bundled")
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+        return None
+
+
 def routing_advice(model):
     # Keep explicit assignments available even when automatic handoff is unjustified.
     local = {key: "local" for key in "SML"}
     if model not in MODELS:
         return dict(by_group=local, reason="different model")
-    for manifest in sorted(
-        BENCH.glob("*/manifest.json"), key=lambda p: p.stat().st_mtime, reverse=True
-    ):
+    fingerprint = freeze()
+    manifests = []
+    for path in BENCH.glob("*/manifest.json"):
+        try:
+            manifests.append((path.stat().st_mtime_ns, path))
+        except OSError:
+            continue
+    for _, manifest in sorted(manifests, reverse=True):
         file = manifest.parent / "report.json"
         try:
             result = read_json(file)
             if (
                 result["completed"] != 18
                 or result["manifest"]["codebuddy"] != model
-                or result["manifest"]["fingerprint"] != freeze()
+                or result["manifest"]["fingerprint"] != fingerprint
+                or result["manifest"] != read_json(manifest)
             ):
                 continue
-            groups = result["groups"]
-            choice = {
-                k: ("candidate" if groups[k]["decision"] == "candidate" else "local") for k in local
-            }
-            return dict(
-                by_group=choice,
-                report=result["id"],
-                evidence_model=model,
-                policy=result.get("policy", STRICT),
-                input_warning=[
-                    k for k in choice if groups[k].get("input_warning") and choice[k] == "candidate"
-                ],
-                total_warning=[
-                    k
-                    for k in choice
-                    if groups[k].get("total_output_saving_pct", 1) <= 0 and choice[k] == "candidate"
-                ],
-            )
+            return recommendations(model, result["groups"], result.get("policy", STRICT),
+                                   report=result["id"], evidence_source="local")
         except (OSError, ValueError, KeyError, TypeError):
             continue
     return dict(by_group=local, reason="no completed comparison")
 
 
 def workload_advice(model):
-    """Use Kimi task categories provisionally until DeepSeek has its own report."""
-    advice = routing_advice(model)
-    if model == DEEPSEEK and "report" not in advice:
-        reference = routing_advice(KIMI)
-        if "report" in reference:
-            return {**reference, "provisional": True}
-    return advice
+    """Never override a completed comparison with a fallback recommendation."""
+    if model not in MODELS:
+        return routing_advice(model)
+    for source in ([model, KIMI] if model == DEEPSEEK else [model]):
+        advice = routing_advice(source)
+        if "report" not in advice:
+            advice = bundled_advice(source)
+        if advice:
+            if source != model:
+                advice["provisional"] = True
+            return advice
+    return dict(by_group=dict(S="local", M="candidate", L="candidate"),
+                evidence_source="default", evidence_model=None, provisional=True,
+                reason="no compatible comparison")
 
 
 def prior_comparison(data):
