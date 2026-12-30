@@ -186,12 +186,17 @@ def discover(root, source):
     return None
 
 
-def plan(root, selector):
+def parse_selector(selector):
     directory, sep, target = selector.rpartition(":")
     relative = Path(directory)
     if (not sep or not TARGET.fullmatch(target) or not relative.parts or relative.is_absolute()
             or ".." in relative.parts or not directory.isprintable()):
         raise ValueError("Expected --check-ninja PROJECT_BUILD_DIR:TARGET")
+    return relative, target
+
+
+def plan(root, selector):
+    relative, target = parse_selector(selector)
     # A build directory is metadata only. Check inputs still follow the regular
     # private path, ignore, repository and text policies when captured.
     directory = root / relative

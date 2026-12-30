@@ -163,6 +163,27 @@ def dimensions(usage):
     )
 
 
+def output_profile(requests, edits, limit, previous=0):
+    """Attribute output to distinct requests. A usage update can precede its tool calls."""
+    peak, later = None, 0
+    for key, usage in requests:
+        if not usage:
+            continue
+        tokens = usage["output_tokens"]
+        peak = max(peak or 0, tokens)
+        if limit and previous >= limit and key in edits:
+            later += 1
+        previous += tokens
+    signals = {}
+    # Small task budgets already have cumulative alerts. Keep the separate signal
+    # for a single unusually large response even when a task has a tiny limit.
+    if limit and peak is not None and peak * 100 >= max(limit, BUDGETS["budget_output"]) * 80:
+        signals["large_request_output"] = peak
+    if later:
+        signals["editing_requests_after_limit"] = later
+    return peak, signals
+
+
 class BudgetStop(RuntimeError):
     """Stop this isolated execution. The incomplete stream cannot authorize a patch."""
 
@@ -182,6 +203,8 @@ class Budget:
         self.folder = None
         self.policy = args.budget_policy or settings["budget_policy"]
         self.advice = None
+        self.output_signals = {}
+        self.peak_request_output = None
         self.stopped = None
         self.stalled_since = None
         self.turn_cap = None
@@ -253,6 +276,13 @@ class Budget:
             totals = self.warn(total, "stream")
             reached = sorted(k for k, v in totals.items() if v >= self.limits[k])
             turns = len(self.requests.rows)
+            requests = ((key, row) for key, (row, _, count) in self.requests.rows.items() if count == 1)
+            self.peak_request_output, observed = output_profile(
+                requests, self.tracker.edit_messages, self.limits["output"], self.previous["output"])
+            if observed.keys() - self.output_signals.keys():
+                print(dump(dict(event="request_output", task=self.task, retry=self.retry,
+                                limit=self.limits["output"], signals=observed)), file=sys.stderr, flush=True)
+            self.output_signals = observed
             stalled = self.tracker.stalled(turns)
             # Usage can precede tool calls for the same response. Give those calls a
             # chance to make progress before acting on a suspected stall.
@@ -266,10 +296,10 @@ class Budget:
                 raise BudgetStop("Budget stopped execution: " + self.stopped)
             signals = self.tracker.signals()
             early = self.early_advice(turns)
-            if reached or stalled or signals or self.alerts or early:
+            if reached or stalled or signals or self.alerts or early or observed:
                 action = ("check_inputs_or_split" if stalled or signals else
-                          early or ("finish_or_split" if reached else "check_progress"))
-                notice = dict(action=action, limits_reached=reached, stalled=stalled, signals=signals)
+                          early or ("finish_or_split" if reached or observed else "check_progress"))
+                notice = dict(action=action, limits_reached=reached, stalled=stalled, signals={**signals, **observed})
                 if early:
                     notice["turns_left_estimate"] = max(0, self.turn_cap - turns)
                 if self.advice != notice:
@@ -292,6 +322,8 @@ class Budget:
             limits=self.limits,
             policy=self.policy,
             stopped=self.stopped,
+            peak_request_output=self.peak_request_output,
+            output_signals=self.output_signals,
             advice=self.advice,
             totals=total or None,
             alerts=self.alerts,

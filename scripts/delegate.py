@@ -154,6 +154,7 @@ def review_event(root, args):
 
 def process_batch(root, args):
     ids = args.id
+    warnings = []
     if len(set(ids)) != len(ids):
         raise ValueError("Duplicate run ID")
     with ExitStack() as held:
@@ -194,7 +195,7 @@ def process_batch(root, args):
             events = []
             for item in items:
                 approval = {}
-                if args.reviewed:
+                if args.reviewed or (args.dry_run and item["review"] == "pending"):
                     if item.get("schema") != 2 or item["review"] != "pending" or item.get("applied"):
                         raise ValueError("Expected a pending isolated proposal")
                     approval = review_event(root, argparse.Namespace(
@@ -209,13 +210,24 @@ def process_batch(root, args):
                 approved.append({**item, **approval})
                 events.append({**approval, "id": item["id"], "applied": True,
                                "applied_digest": item.get("patch_digest"), **activity("apply")})
-            patches.apply_all(root, approved)
+            changes = {path for item in items for path in item["paths"]}
+            for item in items:
+                fields = patches.check_followup(item)
+                level = fields.get("check_level")
+                if patches.stale_recheck(root, item, changes):
+                    warnings.append(dict(id=item["id"], check_level=level, stale_recheck=True))
+                elif fields.get("recheck_recommended") or fields.get("runtime_unconfirmed"):
+                    warnings.append(dict(id=item["id"], check_level=level))
+            patches.apply_all(root, approved, dry_run=args.dry_run)
+            if args.dry_run:
+                return dict(dry_run=True, applicable=True, checks_to_review=warnings)
         record(*events)
+        notes = {"checks_to_review": warnings} if warnings else {}
         if len(ids) > 1:
-            return dict(runs=events)
+            return dict(runs=events, **notes)
         if args.command == "apply" and args.reviewed:
-            return dict(applied=True, verification="pending")
-        return events[0]
+            return dict(applied=True, verification="pending", **notes)
+        return dict(events[0], **notes)
 
 
 def assignment(settings, args, root, reference_paths):
@@ -377,7 +389,8 @@ def run(root, args, instructions=None):
         raise ValueError("Supply the task on stdin")
     if args.wait < 0:
         raise ValueError("Expected nonnegative --wait seconds")
-    if args.retry_on_check_failure and (args.retry or args.check_argv or args.check in ("none", "deferred")):
+    if args.retry_on_check_failure and (args.retry or args.check_argv or args.defer_check
+                                        or args.check in ("none", "deferred")):
         raise ValueError("--retry-on-check-failure requires a new task with a built-in check")
     start = time.monotonic()
     while True:
@@ -510,7 +523,8 @@ def dispatch_once(root, args, instructions, start):
             resumed_draft=args.resume_draft,
             check_retry=args.check_retry,
             queue_ms=queue_ms,
-            progress=progress.read(folder, reference_paths, projected, scopes),
+            progress=progress.read(folder, reference_paths, projected, scopes,
+                                   limit=budget.limits["output"], previous=budget.previous["output"]),
             strategy=strategy,
             prompt_version=version,
             id=run_id,
@@ -582,9 +596,17 @@ def check_options(start):
     start.add_argument("--check-asset", action="append", metavar="FILE",
                        help="Use one tracked binary fixture only in the offline check, repeatable")
     start.add_argument("--check-source", action="append", metavar="FILE.c",
-                       help="Link a project C file into a standalone C test, repeatable")
+                       help="Link a project C file into a standalone test or shared library, repeatable")
+    start.add_argument("--check-library", metavar="ENV",
+                       help="Build a shared library for Python tests and set e.g. PROJECT_HOST_LIB")
+    start.add_argument("--check-include", action="append", metavar="DIR",
+                       help="Use a project header directory for the offline C build, repeatable")
+    start.add_argument("--check-link", action="append", metavar="NAME",
+                       help="Link a system library by name into the offline C build, repeatable")
+    start.add_argument("--check-test", action="append", metavar="FILE.py[:Class[.method]]",
+                       help="Run only these unittest files, classes or methods, repeatable")
     start.add_argument("--check-ubsan", action="store_true",
-                       help="Run the C test or Ninja executable with undefined behavior checks")
+                       help="Enable undefined behavior checks for a C test, Ninja target or shared library")
     start.add_argument(
         "--check-timeout", type=int, help="Proposal check timeout in seconds (default 60)"
     )
@@ -652,8 +674,10 @@ def parser():
     start.add_argument("--budget-policy", choices=BUDGET_POLICIES,
                        help="React to streamed limits (default stalled, warn or stop)")
     check_options(start)
-    replay = commands.add_parser("recheck", help="Check an unapplied proposal offline without another model call")
-    replay.add_argument("id")
+    start.add_argument("--defer-check", action="store_true",
+                       help="Save the selected offline recipe and resolve its inputs only at recheck")
+    replay = commands.add_parser("recheck", help="Check one or more unapplied proposals offline")
+    replay.add_argument("id", nargs="+")
     replay.add_argument("--dry-run", action="store_true",
                         help="Preview offline inputs and target without running tests or recording a result")
     recording = replay.add_mutually_exclusive_group()
@@ -688,6 +712,8 @@ def parser():
     view.add_argument("--format", choices=("json", "diff"), default="json")
     integrate = commands.add_parser("apply")
     integrate.add_argument("id", nargs="+")
+    integrate.add_argument("--dry-run", action="store_true",
+                           help="Validate application and list checks to review without approving or applying")
     integrate.add_argument(
         "--reviewed",
         action="store_true",
@@ -771,7 +797,7 @@ def main():
             change_enabled(root, cmd == "enable")
         return status(root)
     if cmd == "recheck":
-        return proposal_checks.recheck(root, args)
+        return proposal_checks.recheck_all(root, args)
     if cmd == "run":
         return run(root, args)
     if cmd == "run-batch":

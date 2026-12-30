@@ -96,15 +96,30 @@ class Portability(unittest.TestCase):
         (self.root / "sample.py").write_text("a" * 8192)
         self.assertFalse(dispatch.example(self.root, ["new.py"], context))
 
+    def test_split_hints_leave_projection_and_requested_limits_unchanged(self):
+        def plan(kind, paths):
+            projection, cap, hints, inventory = dispatch.describe(
+                self.root, "contract", "", kind, "focused", paths, 18, 14)
+            self.assertEqual(cap, 14)
+            self.assertEqual(projection["files"], len(inventory))
+            return hints
+
+        pair = ["README.md", "README_ZH.md"]
+        self.assertIn("consider_local_for_short_factual_edits", plan("docs", pair))
+        self.assertIn("split_fixture_and_cases", plan("mock", ["src/mock.c", "tests/test_sdk.py"]))
+        self.assertFalse(plan("regression", ["tests/test_a.py", "tests/test_b.py"]))
+        (self.root / "README.md").write_text("X" * 40000)
+        self.assertNotIn("consider_local_for_short_factual_edits", plan("docs", pair))
+
     def test_kind_specific_guidance(self):
         for kind, keyword in (("mock", "callback"), ("algorithm", "tolerances"),
                               ("regression", "trigger"), ("module", "ownership"),
                               ("docs", "heading levels")):
             version, prompt = dispatch.guidance(KIMI, kind, ["new.c"], self.root, "focused")
-            self.assertEqual(version, "kimi-6")
+            self.assertEqual(version, "kimi-7")
             self.assertIn(keyword, prompt)
         version, prompt = dispatch.guidance(DEEPSEEK, "test", ["new.c"], self.root, "focused")
-        self.assertEqual(version, "deepseek-12")
+        self.assertEqual(version, "deepseek-13")
         self.assertIn("last two", prompt)
         self.assertIn("projected paths", prompt)
         self.assertIn("argument representation", prompt)

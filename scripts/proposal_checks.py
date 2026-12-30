@@ -1,5 +1,6 @@
 """Run an optional host-selected check in a fresh, offline copy of a proposal."""
 
+import copy
 import json
 import re
 import shutil
@@ -82,12 +83,67 @@ def selected(spec, folder, item):
         return None
     if mode == "auto" and tests:
         mode = "auto-tests"
-    payload = dict(files=names, sources=spec.get("sources", []), ubsan=spec.get("ubsan", False))
+    payload = dict(files=names, sources=spec.get("sources", []), ubsan=spec.get("ubsan", False),
+                   library=spec.get("library"), includes=spec.get("includes", []),
+                   links=spec.get("links", []), tests=spec.get("tests", {}))
     return dict(spec, builtin=True, argv=["/usr/bin/python3", "-I", "-B", "-c",
                                         RUNNER.read_text(), mode, dump(payload)])
 
 
+def unittest_targets(values):
+    targets = {}
+    for value in values:
+        name, sep, case = value.partition(":")
+        path = patches.path_name(name)
+        if not path.endswith(".py") or (sep and not re.fullmatch(r"[^\W\d]\w*(?:\.[^\W\d]\w*)?", case)):
+            raise ValueError("Expected --check-test FILE.py[:Class[.method]]")
+        names = targets.setdefault(path, [])
+        if case not in names:
+            names.append(case)
+        if len(names) > 1 and "" in names:
+            raise ValueError("Select a whole test module or individual cases within it")
+    return targets
+
+
+def test_options(args, spec):
+    if args.check_test:
+        spec["tests"] = unittest_targets(args.check_test)
+    if args.check_library is not None:
+        name = args.check_library
+        if (not re.fullmatch(r"[A-Z][A-Z0-9_]*_(?:LIB|LIBRARY|SO)(?:_PATH)?", name)
+                or name.startswith(("LD_", "DYLD_", "PYTHON"))):
+            raise ValueError("Expected a project variable such as PROJECT_HOST_LIB")
+        spec["library"] = name
+    if spec.get("tests") or spec.get("library"):
+        if spec["kind"] not in ("auto", "python-unittest"):
+            raise ValueError("Use --check python-unittest for named tests and shared libraries")
+        spec["kind"] = "python-unittest"
+    if args.check_include:
+        spec["includes"] = list(dict.fromkeys(map(patches.path_name, args.check_include)))
+    if args.check_link:
+        if any(not re.fullmatch(r"(?:[A-Za-z0-9_][\w.+-]*|:lib[\w.+-]+\.so(?:\.\d+)*)", name, re.ASCII)
+               for name in args.check_link):
+            raise ValueError("Expected a library name such as m or :libexample.so.1")
+        spec["links"] = list(dict.fromkeys(args.check_link))
+    if args.check_source:
+        spec["sources"] = list(dict.fromkeys(map(patches.path_name, args.check_source)))
+        if any(not name.endswith(".c") for name in spec["sources"]):
+            raise ValueError("--check-source expects a project C source file")
+    if spec.get("library"):
+        if not spec.get("sources"):
+            raise ValueError("--check-library requires at least one --check-source")
+    elif spec.get("sources") or spec.get("includes") or spec.get("links"):
+        if spec["kind"] not in ("auto", "c-test"):
+            raise ValueError("Select a standalone C test or --check-library")
+        spec["kind"] = "c-test"
+    if args.check_ubsan:
+        if spec["kind"] not in ("auto", "ninja", "c-test") and not spec.get("library"):
+            raise ValueError("--check-ubsan requires a C test, Ninja target or shared library")
+        spec["ubsan"] = True
+
+
 def specification(args, previous):
+    defer = getattr(args, "defer_check", False)
     if args.check:
         spec = dict(kind=args.check)
     elif args.check_ninja is not None:
@@ -106,50 +162,81 @@ def specification(args, previous):
         spec = read_json(folder_for(previous["id"]) / "check.json")
         if digest(dump(spec).encode()) != previous["check_digest"]:
             raise ValueError("Retry check changed. Supply the intended check again")
+        if spec.get("recipe"):
+            defer = args.command != "recheck"
+            spec = spec["recipe"]
     else:
         spec = dict(kind="auto")
     if args.check_timeout is not None and args.check_timeout <= 0:
         raise ValueError("Expected positive --check-timeout")
     if args.check_package:
-        spec["packages"] = sorted(package_paths(args.check_package, companions=True))
+        if any(not re.fullmatch(r"[A-Za-z_]\w*(?:\.libs)?", name) for name in args.check_package):
+            raise ValueError("Expected a Python package directory name")
+        spec["packages"] = sorted(set(args.check_package))
     if args.check_context:
         spec["contexts"] = sorted(set(map(patches.path_name, args.check_context)))
     if args.command == "recheck" and spec["kind"] == "deferred" and not args.check:
         spec["kind"] = "auto"
     if args.check_asset:
         spec["assets"] = sorted(set(map(patches.path_name, args.check_asset)))
-    if args.check_source:
-        spec["sources"] = list(dict.fromkeys(map(patches.path_name, args.check_source)))
-        if any(not name.endswith(".c") for name in spec["sources"]):
-            raise ValueError("--check-source expects a project C source file")
-        if spec["kind"] == "auto":
-            spec["kind"] = "c-test"
-        if spec["kind"] != "c-test":
-            raise ValueError("--check-source requires a standalone C test")
-    if args.check_ubsan:
-        if spec["kind"] not in ("auto", "ninja", "c-test"):
-            raise ValueError("--check-ubsan requires a C test or Ninja target")
-        spec["ubsan"] = True
+    test_options(args, spec)
     if spec["kind"] in ("none", "deferred"):
-        if args.command == "recheck":
+        if defer or args.command == "recheck":
             raise ValueError("Select --check auto or an explicit offline recipe for recheck")
         if spec.get("packages") or spec.get("contexts") or spec.get("assets"):
-            raise ValueError("Check inputs need an enabled proposal check")
-    if spec.get("packages"):
-        package_mounts(spec["packages"])
+            raise ValueError("Use --defer-check with a recipe to resolve inputs at recheck")
     spec["timeout"] = args.check_timeout or spec.get("timeout", 60)
+    if defer:
+        return dict(kind="deferred", recipe=spec)
+    if spec.get("packages"):
+        spec["packages"] = sorted(package_paths(spec["packages"], companions=True))
     return spec
+
+
+def shared_contracts(root, offline, assets, scopes, contexts):
+    """An explicit contract inside a larger offline tree already has its own fingerprint."""
+    reused = set()
+    for path in offline:
+        if any(coordination.overlaps(path, s) for s in scopes):
+            raise ValueError("Check-only inputs must be separate from editable scope")
+        for name in contexts:
+            if not coordination.overlaps(path, name):
+                continue
+            if path in assets or not name.startswith(path + "/") or not (root / name).is_file():
+                raise ValueError("Only a read-only file inside a check directory can be reused")
+            reused.add(name)
+    return sorted(reused)
 
 
 def check_inputs(root, spec, scopes, contexts, kind=None):
     """Reserve only dependencies outside the model projection for a target check."""
+    if "recipe" in spec:
+        # Validate the plan's boundaries now without probing future dependencies.
+        plan = spec["recipe"]
+        if plan["kind"] == "ninja":
+            host_c.parse_selector(plan["selector"])
+        assets = plan.get("assets", [])
+        paths = list(plan.get("contexts", [])) + assets
+        paths.extend(name for name in plan.get("includes", []) if not patches.covered(name, scopes + contexts))
+        shared_contracts(root, paths, assets, scopes, contexts)
+        if set(assets).intersection([*plan.get("tests", {}), *plan.get("sources", [])]):
+            raise ValueError("A binary asset cannot supply a test or C source")
+        return []
     offline = list(spec.get("contexts", []))
     offline.extend(spec.get("assets", []))
-    if any(coordination.overlaps(a, b) for a in offline for b in scopes + contexts):
-        raise ValueError("Check-only inputs must be separate from the model projection")
-    for path in spec.get("sources", []):
-        if not (root / path).is_file() or path in spec.get("assets", []):
-            raise ValueError("Expected a regular C input for --check-source")
+    for name in spec.get("includes", ()):
+        if not (root / name).is_dir():
+            raise ValueError("Expected a project header directory for --check-include")
+        if not patches.covered(name, scopes + contexts + offline):
+            offline.append(name)
+    reused = shared_contracts(root, offline, spec.get("assets", ()), scopes, contexts)
+    spec.pop("reused", None)
+    if reused:
+        spec["reused"] = reused
+    for path in [*spec.get("sources", []), *spec.get("tests", {})]:
+        if path in spec.get("assets", []) or (root / path).is_dir() or (
+                not patches.covered(path, scopes) and not (root / path).is_file()):
+            raise ValueError(f"Expected a regular check source or test file: {path}")
         if not patches.covered(path, scopes + contexts + offline):
             offline.append(path)
     discovered = None
@@ -161,7 +248,7 @@ def check_inputs(root, spec, scopes, contexts, kind=None):
             pass  # Missing, stale or unsupported metadata leaves the built-in check in place.
         if discovered:
             spec.update(discovered)
-    if spec["kind"] != "ninja" and (spec.get("sources") or spec.get("ubsan")):
+    if spec["kind"] in ("auto", "c-test") and (spec.get("sources") or spec.get("ubsan")):
         if not any((p.endswith(".c") and p not in spec.get("sources", ())) or (root / p).is_dir()
                    for p in scopes):
             raise ValueError("Select a standalone C test in scope or use a Ninja target")
@@ -194,7 +281,8 @@ def capture_inputs(root, folder, spec, offline, held):
         return None
     trial = Path(held.enter_context(tempfile.TemporaryDirectory()))
     try:
-        snapshot = patches.capture(root, trial, [], offline, assets=spec.get("assets", ()))
+        snapshot = patches.capture(root, trial, [], offline, assets=spec.get("assets", ()),
+                                   reused=spec.get("reused", ()))
     except patches.NonTextFile as error:
         raise ValueError(f"{error}. For a tracked binary fixture, use --check-asset FILE") from None
     write_json(folder / "check-inputs" / "before.json", snapshot)
@@ -204,20 +292,49 @@ def capture_inputs(root, folder, spec, offline, held):
 def preview(spec, offline, projection=None):
     """Show requested inputs and inferred dependencies before running user code."""
     projection = dict(projection or {})
-    if spec["kind"] == "ninja":
+    if spec["kind"] == "ninja" and "plan" in spec:
         plan = spec["plan"]
         projection["offline_target"] = dict(name=plan["target"], units=len(plan["units"]),
                                             inputs=len(plan["inputs"]), selector=spec["selector"],
                                             automatic=spec.get("automatic", False))
+    elif spec["kind"] == "ninja":
+        projection["offline_target"] = dict(selector=spec["selector"])
+    if spec.get("recipe"):
+        projection["recheck_plan"] = preview(spec["recipe"], spec["recipe"].get("contexts", []))
     return dict(check=spec["kind"], check_contexts=offline, projection=projection,
+                reused_contexts=spec.get("reused", []),
+                check_library=spec.get("library"), check_tests=spec.get("tests", {}),
+                check_includes=spec.get("includes", []), check_links=spec.get("links", []),
                 check_assets=spec.get("assets", []), check_sources=spec.get("sources", []),
                 check_ubsan=spec.get("ubsan", False), check_packages=spec.get("packages", []))
 
 
-def recheck(root, args):
-    """Keep the original check and approval independent from a later offline observation."""
+def recheck_all(root, args):
+    """Process independent proposals in order. One unavailable dependency need not hide the rest."""
+    if len(set(args.id)) != len(args.id):
+        raise ValueError("Duplicate run ID")
     if args.dry_run and args.record:
         raise ValueError("A recheck preview has no result to record")
+    rows = []
+    for key in args.id:
+        single = copy.copy(args)
+        single.id = key
+        try:
+            row = recheck(root, single)
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            if len(args.id) == 1:
+                raise
+            row = dict(id=key, error=str(exc), **getattr(exc, "details", {}))
+        if len(args.id) == 1:
+            return row
+        rows.append(row)
+    issues = [r["id"] for r in rows if r.get("error") or r.get("recheck_failed") or r.get("apply_blocked")]
+    review = [r["id"] for r in rows if r["id"] in issues or r.get("runtime_unconfirmed")]
+    return dict(runs=rows, issues=issues, checks_to_review=review, dry_run=args.dry_run)
+
+
+def recheck(root, args):
+    """Keep the original check and approval independent from a later offline observation."""
     with ExitStack() as held:
         trial = Path(held.enter_context(tempfile.TemporaryDirectory()))
         with project_lock(root, readonly=True):
@@ -263,10 +380,14 @@ def recheck(root, args):
         if save:
             result = outcome["proposal_check"]
             observation = {k: result[k] for k in ("kind", "status", "duration_ms", "cause", "performed",
-                                                  "ubsan", "hint", "location", "skipped_tests")
+                                                  "ubsan", "hint", "location", "skipped_tests",
+                                                  "passed_tests", "target_passed", "target_skipped", "native")
                            if k in result}
             if "apply_blocked" in outcome:
                 observation["apply_blocked"] = True
+            if extra and result["status"] == "passed":
+                write_json(folder / "recheck-inputs.json", extra.snapshot)
+                observation["inputs_digest"] = extra.digest
             record(dict(id=args.id, event="recheck", event_time=time.time(), recheck_result=observation))
         return outcome
 
@@ -306,11 +427,11 @@ def run_check(folder, meta, spec, expected, extra=None):
             return "timeout", tail if spec.get("builtin") else ""
         if not process.returncode:
             if spec.get("builtin"):
-                output.seek(max(0, output.tell() - 256))
+                output.seek(max(0, output.tell() - 1024))
                 lines = output.read().decode("utf8", errors="replace").splitlines()
                 if not lines or not lines[-1].startswith("proposal-check "):
                     return "failed", "The proposal check exited before reporting its result"
-                return "passed", lines[-1].removeprefix("proposal-check ")[:160]
+                return "passed", lines[-1].removeprefix("proposal-check ")
             return "passed", ""
         output.seek(max(0, output.tell() - 2048))
         tail = output.read().decode("utf-8", errors="replace").strip()
@@ -320,6 +441,14 @@ def run_check(folder, meta, spec, expected, extra=None):
         ))
         status = "unavailable" if unavailable else "failed"
         return status, tail or f"Exit {process.returncode}"
+
+
+def test_counts(report):
+    if not isinstance(report, dict):
+        return {}
+    keys = ("passed_tests", "skipped_tests", "target_passed", "target_skipped")
+    return {key: report[key] for key in keys if type(report.get(key)) is int
+            and report[key] >= (1 if key == "skipped_tests" else 0)}
 
 
 def diagnosis(status, text, paths):
@@ -348,10 +477,19 @@ def diagnosis(status, text, paths):
         return dict(cause="environment")
     if status != "failed":
         return {}
-    if text.endswith("All unittest cases were skipped"):
-        return dict(cause="skipped_tests", hint="check_test_prerequisites")
+    if text.endswith(("All unittest cases were skipped", "All targeted unittest cases were skipped")):
+        result = dict(cause="skipped_tests", hint="check_test_prerequisites")
+        lines = text.splitlines()
+        if len(lines) >= 2 and lines[-2].startswith("proposal-counts "):
+            try:
+                result.update(test_counts(json.loads(lines[-2].removeprefix("proposal-counts "))))
+            except ValueError:
+                pass
+        return result
     if text.endswith("No unittest cases found in changed tests"):
         return dict(cause="empty_suite", hint="select_test_modules_or_check_argv")
+    if text.endswith("Selected unittest case was not found"):
+        return dict(cause="missing_test", hint="check_test_selector")
     runtime = re.search(r"/work/([^\n]+?):(\d{1,7}):\d+: runtime error:", text)
     if runtime:
         result = dict(cause="undefined_behavior", hint="review_index_bounds_and_lifetime")
@@ -360,7 +498,8 @@ def diagnosis(status, text, paths):
         return result
     # A caller or "included from" line can mention the candidate even when
     # the failure belongs to a separate test fixture. Use the actual error site.
-    errors = re.findall(r"(?m)^(AssertionError|SyntaxError|IndentationError|IndexError|TypeError|ValueError)\b", text)
+    errors = re.findall(r"(?m)^(AssertionError|SyntaxError|IndentationError|IndexError|TypeError|"
+                        r"ValueError|AttributeError|KeyError|NameError|OverflowError|RuntimeError)\b", text)
     if errors:
         cause = {"AssertionError": "assertion", "SyntaxError": "syntax",
                  "IndentationError": "syntax"}.get(errors[-1], "python_error")
@@ -390,6 +529,8 @@ def check(folder, item, spec, extra=None, *, draft=False):
     eligible = patches.applicable(item) or (draft and patches.resumable(item))
     if spec["kind"] == "deferred" and eligible:
         item["proposal_check"] = dict(kind="deferred", status="deferred")
+        if "recipe" in spec:
+            item["proposal_check"]["planned"] = spec["recipe"]["kind"]
         return dict(item["proposal_check"], recheck_recommended=True)
     if spec["kind"] == "none" or (spec["kind"] == "auto" and not eligible):
         return None
@@ -416,6 +557,8 @@ def check(folder, item, spec, extra=None, *, draft=False):
         result.update(diagnosis(status, summary, item["paths"]))
     if spec.get("ubsan"):
         result["ubsan"] = True
+    if spec.get("library"):
+        result["native"] = True
     if status == "timeout":
         summary = f"Check exceeded {spec['timeout']} seconds"
     elif spec.get("assets") and status != "passed":
@@ -428,9 +571,7 @@ def check(folder, item, spec, extra=None, *, draft=False):
                 checks = report.get("performed")
                 if isinstance(checks, list) and all(c in CHECKS for c in checks):
                     result["performed"] = checks
-                skipped = report.get("skipped_tests")
-                if type(skipped) is int and skipped > 0:
-                    result["skipped_tests"] = skipped
+                result.update(test_counts(report))
         except ValueError:
             pass
         summary = ""

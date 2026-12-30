@@ -10,8 +10,10 @@ import coordination
 from common import check_enabled, dump
 
 ENTRY = Path(__file__).with_name("delegate.py")
-MULTIPLE = {"scope", "context", "reference", "check_package", "check_context", "check_asset", "check_source"}
-STRINGS = {"task", "kind", "strategy", "check", "check_ninja", "model", "budget_policy", "login_source"}
+MULTIPLE = {"scope", "context", "reference", "check_package", "check_context", "check_asset", "check_source",
+            "check_test", "check_include", "check_link"}
+STRINGS = {"task", "kind", "strategy", "check", "check_ninja", "model", "budget_policy", "login_source",
+           "check_library"}
 INTEGERS = {"max_turns", "check_timeout", "budget_input", "budget_uncached", "budget_output"}
 
 
@@ -25,7 +27,7 @@ def arguments(row):
         option = "--" + key.replace("_", "-") + "="
         if key == "brief":
             continue
-        if key in ("retry_on_check_failure", "check_ubsan") and type(value) is bool:
+        if key in ("retry_on_check_failure", "check_ubsan", "defer_check") and type(value) is bool:
             if value:
                 result.append(option[:-1])
         elif key in MULTIPLE:

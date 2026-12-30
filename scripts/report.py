@@ -427,11 +427,28 @@ def historical_tables(data):
             "编辑前探索",
             ["执行样本", "首次编辑轮次中位数", "轮次样本", "无编辑", "编辑前 Credits", "额度样本", "编辑前占比"],
             [[costs["samples"], num(costs["first_edit_turn_median"]), costs["first_edit_samples"],
-              costs["no_edit"], num(costs["pre_edit_credits"]), costs["pre_edit_samples"],
+              costs["no_edit"], num(costs["pre_edit_credits"]), costs["paired_credit_samples"],
               rate(costs["pre_edit_credit_share"])]],
         )
+        if costs["peak_request_samples"]:
+            yield (
+                "单次请求与首次编辑",
+                ["有明细的执行", "最大单次输出", "大请求执行数", "超限后仍编辑的执行数",
+                 "首次编辑输出中位数", "首次编辑 Credits", "计价样本"],
+                [[costs["peak_request_samples"], num(costs["peak_request_output"]),
+                  costs["signals"].get("large_request_output", 0),
+                  costs["signals"].get("editing_requests_after_limit", 0),
+                  num(costs["first_edit_request_output_median"]), price(costs["first_edit_request_credits"]),
+                  costs["first_edit_request_credit_samples"]]],
+            )
+        if costs["unconfirmed_credit_samples"]:
+            yield ("未确认费用（单列）", ["已观测执行数", "请求明细 Credits"],
+                   [[costs["unconfirmed_credit_samples"], price(costs["unconfirmed_credits"])]])
         per_chain = tasks["credits_per_accepted_chain"]
         cost = tasks["cost"]
+        if cost["repair_samples"]:
+            yield ("本地修正与末次提案的行差异", ["已采纳修正样本", "增加行", "删除行"],
+                   [[cost["repair_samples"], cost["repair_additions"], cost["repair_deletions"]]])
         if costs["read_errors"]:
             yield (
                 "读取失败分类",
@@ -453,8 +470,8 @@ def historical_tables(data):
         )
         yield (
             "任务成本",
-            ["每条通过链 Credits", "已计价任务链", "说明长于保留内容", "可比较样本"],
-            [[num(round(per_chain, 4) if per_chain is not None else None), tasks["priced_chains"],
+            ["每条通过链 Credits", "已计价任务链", "未计价任务链", "说明长于保留内容", "可比较样本"],
+            [[num(round(per_chain, 4) if per_chain is not None else None), tasks["priced_chains"], cost["unpriced_chains"],
               tasks["brief_exceeds_retained"], tasks["brief_comparison_samples"]]],
         )
     if tasks["reasons"]:
@@ -487,6 +504,15 @@ def historical_tables(data):
     )
     checks = tasks["checks"]
     deferred = checks["deferred"]
+    if checks["native"]:
+        yield "本地动态库检查", ["末次检查结果", "任务数"], sorted(checks["native"].items())
+    targets = checks["targets"]
+    if targets["samples"]:
+        yield ("目标用例执行情况", ["有计数的任务", "目标用例通过", "目标用例跳过"],
+               [[targets["samples"], targets["passed"], targets["skipped"]]])
+    if missing := checks["deferred_without_record"]:
+        yield ("末次暂缓且无补检记录", ["集成验证通过", "拒绝", "验证失败", "未完成"],
+               [[missing.get(k, 0) for k in ("integrated", "rejected", "verification_failed", "open")]])
     tests = checks["test_tasks"]
     if tests["count"]:
         yield (

@@ -60,6 +60,7 @@ def metadata(item):
         # Old runs can supply numeric observations until their snapshots expire.
         folder = folder_for(item["id"])
         observed = item["progress"] if "progress" in item else progress.read(folder)
+        observed = progress.request_history(folder, observed, item)
         result = dict(item, progress=progress.classify_legacy(folder, observed, item.get("scopes")))
         check = item.get("proposal_check") or {}
         if "check_mode" not in item and item.get("check_digest") and not check:
@@ -478,6 +479,12 @@ def check_rates(details):
     deferred = [status for d in details for initial, status in zip(d["checks"], d["rechecks"])
                 if initial == "deferred"]
     completed = sum(s in executed for s in deferred)
+    unrecorded = Counter()
+    for row in details:
+        if row["checks"][-1] == "deferred" and not row["rechecks"][-1]:
+            outcome = ("integrated" if row["final_pass"] else "rejected" if row["review"] == "failed"
+                       else "verification_failed" if row["verification"] == "failed" else "open")
+            unrecorded[outcome] += 1
     first = [d["checks"][0] for d in enabled]
     retry = [d["checks"][-1] for d in enabled if d["attempts"] > 1]
 
@@ -499,6 +506,7 @@ def check_rates(details):
         modes=Counter(mode for d in details for mode in d["check_modes"]),
         deferred=dict(requested=len(deferred), completed=completed, passed=deferred.count("passed"),
                       completion_rate=ratio(completed, len(deferred))),
+        deferred_without_record=unrecorded,
         rechecks=Counter(s for d in details for s in d["rechecks"] if s),
         first=result(first),
         retry=result(retry),
@@ -623,8 +631,15 @@ def delivery_cost(decided):
     complete = len(retained) == len(samples)
     retries = [d for d in decided if d.get("attempts", 1) > 1]
     retry_costs = [d["retry_credits"] for d in retries if d.get("retry_credits") is not None]
+    repairs = [(d.get("retention") or {}).get("latest") for d in decided
+               if d["final_pass"] and d.get("codex_fix")]
+    local = [s for s in repairs if s and all(number(s.get(k)) for k in ("local_additions", "local_deletions"))]
     return dict(
         credits=credits,
+        unpriced_chains=len(decided) - len(priced),
+        repair_samples=len(local),
+        repair_additions=sum(s["local_additions"] for s in local) if local else None,
+        repair_deletions=sum(s["local_deletions"] for s in local) if local else None,
         retried_chains=len(retries),
         priced_retries=len(retry_costs),
         retry_credits=round(sum(retry_costs), 6) if retry_costs else None,
@@ -721,6 +736,7 @@ def tasks(items, records):
         changes = [change for step in steps for change in corrections(step)]
         final_pass = passed(latest) if full else None
         limits = [step.get("budget") for step in steps]
+        last_check = check_evidence.latest(latest) or {}
         exceeded = any(a["percent"] == 100 for b in limits if b for a in b["alerts"])
         measured = all(limits) and all(not b.get("missing_attempts") for b in limits)
         details.append(
@@ -743,6 +759,9 @@ def tasks(items, records):
                 checks=[s.get("proposal_check", {}).get("status") for s in steps],
                 check_modes=[dimension(s, "check") for s in steps],
                 evidence=dimension(latest, "evidence"),
+                latest_test={name: last_check[name] for name in
+                             ("native", "passed_tests", "skipped_tests", "target_passed", "target_skipped")
+                             if name in last_check},
                 test_task=check_evidence.test_paths(latest.get("kind"), latest.get("paths")),
                 recheck_history=[entry for s in steps for entry in check_evidence.observations(s)],
                 rechecks=[s.get("recheck_result", {}).get("status") for s in steps],

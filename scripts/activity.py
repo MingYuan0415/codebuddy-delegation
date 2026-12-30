@@ -5,6 +5,11 @@ from collections import Counter
 from os.path import normpath
 
 
+def message_id(event):
+    return (event.get("_messageId") or (event.get("message") or {}).get("id")
+            or event.get("message_id") or (event.get("providerData") or {}).get("messageId"))
+
+
 def blocks(event):
     if event["type"] == "function_call":
         yield dict(type="tool_use", name=event["name"], input=event.get("arguments"),
@@ -27,6 +32,7 @@ class Tracker:
         self.calls = {}
         self.reads = set()
         self.edits = set()
+        self.edit_messages = set()
         self.counts = Counter()
         self.edit_attempts = 0
         self.failed_edits = 0
@@ -53,6 +59,9 @@ class Tracker:
                 self.reads.add(key)
             else:
                 self.edit_attempts += 1
+                message = message_id(event)
+                if message:
+                    self.edit_messages.add(message)
                 self.reads.clear()
                 # A request repeated byte for byte is different from several edits
                 # to separate locations in the same file.

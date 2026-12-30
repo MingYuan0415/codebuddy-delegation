@@ -148,6 +148,21 @@ target = "tests/test_sum.c"''').replace(
         self.assertEqual(checks["coverage_rate"], 1)
         self.assertEqual(self.repo.joinpath(TEST).read_text(), SOURCE)
 
+    def test_defer_named_target_until_its_build_directory_exists(self):
+        self.build.rename(self.repo / "later")
+        self.cmd(*self.args[:-1], "../outside:target", "--defer-check", "--dry-run", brief="test", exit=2)
+        args = (*self.args, "--defer-check", "--check-ubsan")
+        preview = self.cmd(*args, "--dry-run", brief="test")
+        planned = preview["projection"]["recheck_plan"]
+        self.assertEqual(planned["projection"]["offline_target"]["selector"], TARGET)
+        item = self.cmd(*args, brief="test")
+        self.assertEqual(item["proposal_check"]["planned"], "ninja")
+        self.cmd("recheck", item["id"], "--dry-run", exit=2)
+        (self.repo / "later").rename(self.build)
+        result = self.cmd("recheck", item["id"])
+        self.assertEqual(result["check_level"], "runtime")
+        self.assertTrue(result["proposal_check"]["ubsan"])
+
     def test_executable_assertion_and_retry_cover_the_candidate(self):
         self.configure(SOURCE.replace("43", "44"))
         item = self.cmd(*self.args, brief="test")

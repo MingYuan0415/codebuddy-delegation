@@ -34,12 +34,15 @@ def describe(work, instructions, excerpts, category, strategy, scopes, cap, expl
                       brief_bytes=len(instructions.encode()), reference_bytes=len(excerpts.encode()))
     limit = turn_limit(cap, explicit, category, strategy, scopes, projection)
     hints = []
-    if category in ("test", "regression") and (len(inputs) > 12 or projection["bytes"] > 131072):
+    mixed = len({Path(name).suffix for name in scopes} & {".c", ".cpp", ".py"}) > 1
+    if category in ("test", "regression", "mock") and (mixed or len(inputs) > 12 or projection["bytes"] > 131072):
         hints.append("split_fixture_and_cases")
     if projection["bytes"] > 65536 and not excerpts:
         hints.append("provide_line_references")
     if category == "docs" and len(scopes) > 2:
         hints.append("limit_to_one_topic_and_its_translation")
+    if category == "docs" and strategy == "focused" and len(scopes) <= 2 and projection["bytes"] <= 32768:
+        hints.append("consider_local_for_short_factual_edits")
     # Only expose the inventory of the existing projection. Never expand the input set.
     inventory = []
     for file in inputs[:24]:
@@ -164,7 +167,7 @@ def guidance(model, kind, scopes, work, strategy):
     else:
         task = "Use the nearby pattern and implement the requested behavior."
     if model == DEEPSEEK:
-        version = "deepseek-12"
+        version = "deepseek-13"
         new = [p for p in scopes if not (work / p).exists()]
         if new:
             task += f" New destinations {dump(new)} are absent. Write them directly from the contract."
@@ -181,30 +184,33 @@ def guidance(model, kind, scopes, work, strategy):
             task += (" Size call logs for all attempts, including failures and re-entry. Check capacity "
                      "before indexing and reset per-case counters independently of live resources.")
         elif test:
-            task += (" Check the actual API argument representation and units before constructing "
-                     "vectors. Bound loops. Verify path components and subprocess output streams "
-                     "against the fixture. Use a small independent oracle.")
+            task += (" Check the API argument representation, units and return types against the "
+                     "contract. Use public behavior and a small independent oracle. For missing "
+                     "members or callbacks, report the missing contract instead of guessing. "
+                     "Bound loops and verify paths and subprocess output streams against the fixture.")
     else:
-        version = "kimi-6"
+        version = "kimi-7"
         new = [p for p in scopes if not (work / p).exists()]
         if new:
             task += f" New paths {dump(new)} are absent. Write them directly."
-        task += (" Match the nearest example's names, layout and level of detail. "
-                 "Avoid extra abstractions, unrelated cleanup and duplicate cases.")
+        task += (" Read only projected paths. When a file is absent, use the supplied contract "
+                 "or report the missing fact. Never guess missing APIs or try alternate directory prefixes. "
+                 "Match the example's names and layout. Avoid duplicate cases and unrelated edits.")
         if kind == "docs":
             task += " Keep the section order, heading levels and table structure. Update paired facts together."
         elif kind == "mock" or (test and any(re.search(r"(mock|fake)", Path(p).stem, re.I) for p in scopes)):
             task += (" Implement only observed calls. Reset state between cases. Follow ownership, "
                      "callback order and teardown rules, including partial initialization.")
         elif kind == "algorithm":
-            task += (" Derive expected values independently. State units, rounding and tolerances. "
-                     "Check both sides of discontinuities and guard intermediate overflow.")
+            task += (" Verify units, rounding, tolerances and return shape at boundaries. For selection "
+                     "and pruning, trace a tie and a strict improvement. Check the specified order "
+                     "against an independent small oracle. Guard intermediate overflow.")
         elif test:
-            task += (" Use the smallest fixture that fits the assigned cases. Derive expected "
-                     "values independently. For ranges, calculate the last valid and first "
-                     "invalid examples in the same units. For state changes, check preconditions, "
-                     "failure and repeated cleanup. Inject faults only on the intended operation. "
-                     "Wait for observable events instead of guessing a delay.")
+            task += (" Verify types and units. Derive expected values independently. "
+                     "Preserve unscaled fields. Check adjacent bounds after offsets and scaling. "
+                     "Use a small fixture that reaches the intended branch, including ties and exclusions "
+                     "where relevant. Check preconditions, inject faults on the intended operation, "
+                     "wait for observable events and verify repeated cleanup.")
             if kind == "regression":
                 task += " Show the exact trigger, observable failure and a neighboring passing control."
         elif kind != "refactor":

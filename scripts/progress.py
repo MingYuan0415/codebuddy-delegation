@@ -9,9 +9,9 @@ from statistics import median
 
 import coordination
 import patches
-from activity import Tracker, blocks
+from activity import Tracker, blocks, message_id
 from common import folder_for, history, project_lock, read_json
-from tokens import checked_usage, stages
+from tokens import Requests, checked_usage, output_profile, stages
 
 LIMITS = dict(pre_edit_turns=8, max_no_tool_streak=4, read_errors=3, pre_edit_read_bytes=65536)
 
@@ -34,10 +34,11 @@ def amount(value):
     return type(value) in (float, int) and isfinite(value) and value >= 0
 
 
-def observe(records, references=(), projected=None, scopes=()):
+def observe(records, references=(), projected=None, scopes=(), *, limit=None, previous=0):
     tracker = Tracker(projected, scopes)
     calls, before = Counter(), Counter()
     rows, totals, pending_reads = {}, {}, {}
+    legacy = Requests()
     tool_messages = set()
     first_edit = edit_message = None
     read_errors = read_bytes = reference_reads = 0
@@ -53,8 +54,9 @@ def observe(records, references=(), projected=None, scopes=()):
             key = stage.get("messageId") or stage.get("id")
             if key:
                 rows.setdefault((request, key), {}).update(stage)
-        message = event.get("message") or {}
-        mid = event.get("_messageId") or message.get("id") or event.get("message_id")
+        if not rows:
+            legacy.observe(event)
+        mid = message_id(event)
         for block in blocks(event):
             if block.get("type") == "tool_result":
                 prior = pending_reads.pop(block.get("tool_use_id"), None)
@@ -94,12 +96,26 @@ def observe(records, references=(), projected=None, scopes=()):
                   pre_edit_read=before["Read"], pre_edit_grep=before["Grep"],
                   pre_edit_glob=before["Glob"], pre_edit_credits=None)
     ordered = list(rows.values())
+    # Earlier CLIs emitted provider usage per message without turnUsage stages.
+    # A multi-request aggregate cannot establish a peak or an edit boundary.
+    if not ordered and not legacy.conflict and all(n == 1 for _, _, n in legacy.rows.values()):
+        ordered = [dict(messageId=key, usage=row) for key, (row, _, _) in legacy.rows.items()]
     ids = [s.get("messageId") for s in ordered]
+    peak, signals = output_profile(((s.get("messageId"), checked_usage(s.get("usage"))) for s in ordered),
+                                   tracker.edit_messages, limit, previous)
+    result["peak_request_output"] = peak
+    if credits is None and ordered and all(amount(s.get("credits")) for s in ordered):
+        result["unconfirmed_credits"] = round(sum(s["credits"] for s in ordered), 6)
     if ordered and (first_edit is None or (edit_message and edit_message in ids)):
         index = len(ordered) if first_edit is None else ids.index(edit_message)
         result["pre_edit_turns"] = index
         if first_edit is not None:
             result["first_edit_turn"] = index + 1
+            edit = ordered[index]
+            if amount(edit.get("credits")):
+                result["first_edit_request_credits"] = edit["credits"]
+            if usage := checked_usage(edit.get("usage")):
+                result["first_edit_request_output"] = usage["output_tokens"]
         if None not in tool_messages and all(ids[:index]):
             longest = streak = 0
             for key in ids[:index]:
@@ -123,14 +139,35 @@ def observe(records, references=(), projected=None, scopes=()):
     advisory = dict(result, read_errors=tracker.read_errors)
     result["signals"] = {k: advisory[k] for k, limit in LIMITS.items() if advisory.get(k, 0) >= limit}
     result["signals"].update(tracker.signals())
+    result["signals"].update(signals)
     return result
 
 
-def read(folder, references=(), projected=None, scopes=()):
+def read(folder, references=(), projected=None, scopes=(), *, limit=None, previous=0):
     try:
-        return observe(events(folder), references, projected, scopes)
+        return observe(events(folder), references, projected, scopes, limit=limit, previous=previous)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
         return {}
+
+
+def request_history(folder, observed, item):
+    """Enrich old records with request measurements while the isolated log still exists."""
+    if "peak_request_output" in observed or not observed:
+        return observed
+    budget = item.get("budget") or {}
+    limit = budget.get("limits", {}).get("output")
+    usage = checked_usage(item.get("request_usage"))
+    previous = max(0, (budget.get("totals") or {}).get("output", 0) - usage["output_tokens"]) if usage else 0
+    replay = read(folder, limit=limit, previous=previous)
+    if not replay or replay["first_edit"] != observed.get("first_edit") or replay["calls"] != observed.get("calls"):
+        return observed
+    keys = ("first_edit_request_output", "first_edit_request_credits", "peak_request_output",
+            "unconfirmed_credits")
+    result = dict(observed, **{key: replay[key] for key in keys if key in replay})
+    signals = {k: v for k, v in replay["signals"].items()
+               if k in ("large_request_output", "editing_requests_after_limit")}
+    result["signals"] = {**observed.get("signals", {}), **signals}
+    return result
 
 
 def classify_legacy(folder, observed, scopes):
@@ -176,7 +213,8 @@ def pending(root, *, compact=False, paths=(), readonly=False):
             except FileNotFoundError:
                 pass
             if compact:
-                data = {key: data[key] for key in ("calls", "first_edit_turn", "signals", "advice")
+                data = {key: data[key] for key in ("calls", "first_edit_turn", "first_edit_request_output",
+                                                   "peak_request_output", "signals", "advice")
                         if data.get(key)}
             pending.append(dict(id=run["id"], task=run["task"], action="running", **data))
     for run in records.values():
@@ -254,8 +292,20 @@ def summarize(items):
     measured = [r for r in rows if r.get("pre_edit_credits") is not None]
     paired = [r for r in measured if r.get("credits") is not None]
     total = sum(r["credits"] for r in paired)
+    first = [r["first_edit_request_credits"] for r in known if amount(r.get("first_edit_request_credits"))]
+    outputs = [r["first_edit_request_output"] for r in rows if amount(r.get("first_edit_request_output"))]
+    peaks = [r["peak_request_output"] for r in rows if amount(r.get("peak_request_output"))]
+    incomplete = [r["unconfirmed_credits"] for r in rows if r.get("credits") is None
+                  and amount(r.get("unconfirmed_credits"))]
     return dict(
         samples=len(rows), first_edit_samples=len(turns),
+        peak_request_samples=len(peaks), peak_request_output=max(peaks, default=None),
+        first_edit_request_credit_samples=len(first),
+        first_edit_request_credits=round(sum(first), 6) if first else None,
+        first_edit_request_output_median=median(outputs) if outputs else None,
+        first_edit_request_output_samples=len(outputs),
+        unconfirmed_credit_samples=len(incomplete),
+        unconfirmed_credits=round(sum(incomplete), 6) if incomplete else None,
         unclassified_read_errors=sum(r.get("read_errors", 0) for r in rows if "new_file_probes" not in r),
         first_edit_turn_median=median(turns) if turns else None,
         signals=Counter(key for r in rows for key in r["signals"]),
@@ -264,7 +314,7 @@ def summarize(items):
         credit_samples=len(known), pre_edit_samples=len(measured),
         pre_edit_credit_share=sum(r["pre_edit_credits"] for r in paired) / total if total else None,
         paired_credit_samples=len(paired),
-        pre_edit_credits=round(sum(r["pre_edit_credits"] for r in measured), 6) if measured else None,
+        pre_edit_credits=round(sum(r["pre_edit_credits"] for r in paired), 6) if paired else None,
         no_edit_credits=round(sum(r["credits"] for r in known if r["first_edit"] is None), 6)
         if known else None,
         **{key: sum(r.get(key, 0) for r in rows) for key in

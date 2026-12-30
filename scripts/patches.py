@@ -205,7 +205,7 @@ def tracked_asset(root, name):
         raise ValueError(f"Select one tracked, regular file for --check-asset: {name}")
 
 
-def capture(root, folder, scopes, contexts, *, assets=()):
+def capture(root, folder, scopes, contexts, *, assets=(), reused=()):
     if assets and (scopes or not set(assets).issubset(contexts)):
         raise ValueError("Binary assets are limited to named offline check inputs")
     for name in assets:
@@ -215,6 +215,10 @@ def capture(root, folder, scopes, contexts, *, assets=()):
     for name in contexts:
         if not any(covered(f, [name]) for f in files):
             raise ValueError(f"Missing or empty context: {name}")
+    if reused:
+        if scopes or not set(reused).issubset(files) or set(reused).intersection(assets):
+            raise ValueError("Expected projected read-only files within the check directory")
+        files = sorted(set(files).difference(reused))
     repos = {root} | {owner(root, n) for n in files + scopes}
     repo_ids = {str(repo.relative_to(root)): repo_meta(repo) for repo in repos}
     readonly = [f for f in files if not covered(f, scopes)]
@@ -244,6 +248,8 @@ def capture(root, folder, scopes, contexts, *, assets=()):
     )
     if assets:
         value["assets"] = sorted(assets)
+    if reused:
+        value["reused"] = sorted(reused)
     write_json(folder / "before.json", value)
     return value
 
@@ -259,11 +265,13 @@ def check_originals(root, meta, touched):
             raise ValueError("Worktree or submodule identity changed")
     tracked = meta["files"]
     selected = selected_files(root, meta["scopes"] + meta["contexts"])
-    if set(selected) != set(tracked):
-        changed = min(set(selected).symmetric_difference(tracked))
+    expected = set(tracked).union(meta.get("reused", ()))
+    if set(selected) != expected:
+        changed = min(set(selected).symmetric_difference(expected))
         raise ValueError(f"Worktree changed since snapshot: {changed}")
     names = set(tracked) | set(touched)
-    ignored(root, names)
+    if names:
+        ignored(root, names)
     assets = meta.get("assets", ())
     for name in assets:
         tracked_asset(root, name)
@@ -457,6 +465,8 @@ def check_followup(item):
         fields.update(check_evidence.feedback(item, latest or original))
         if (latest or original).get("status") in ("deferred", "unavailable", "timeout", "failed"):
             fields["recheck_recommended"] = True
+            if original.get("planned"):
+                fields["planned_check"] = original["planned"]
         if resumable(item):
             fields["draft_only"] = True
     return fields
@@ -491,6 +501,25 @@ def check_inputs(root, folder, meta, item):
         check_originals(root, extra, [])
 
 
+def stale_recheck(root, item, changes=()):
+    """Later check-only dependencies inform the reviewer without altering approval inputs."""
+    fingerprint = (item.get("recheck_result") or {}).get("inputs_digest")
+    if not fingerprint:
+        return False
+    try:
+        inputs = read_json(folder_for(item["id"]) / "recheck-inputs.json")
+        if snapshot_digest(inputs) != fingerprint:
+            return True
+        # Another patch in this application may replace a dependency even
+        # while the current worktree still matches the recorded recheck.
+        if any(covered(path, inputs["contexts"]) for path in changes):
+            return True
+        check_originals(root, inputs, [])
+        return False
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return True
+
+
 def approved(root, item):
     if (
         not applicable(item)
@@ -504,7 +533,7 @@ def approved(root, item):
     return folder, meta, data
 
 
-def apply_all(root, items):
+def apply_all(root, items, *, dry_run=False):
     """Verify every input and replay all independent changes in one Git operation."""
     checked = [approved(root, item) for item in items]
     data = b"".join(patch_bytes for _, _, patch_bytes in checked)
@@ -533,6 +562,8 @@ def apply_all(root, items):
         replay(root, "--check")
         for item, (folder, meta, _) in zip(items, checked, strict=True):
             check_inputs(root, folder, meta, item)
+        if dry_run:
+            return
         replay(root)
     for item in items:
         for name in item["paths"]:

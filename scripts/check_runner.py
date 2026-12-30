@@ -3,6 +3,7 @@
 import ast
 import importlib.util
 import json
+import os
 import re
 import subprocess
 import sys
@@ -15,11 +16,13 @@ from urllib.parse import unquote
 class TestResult(unittest.TextTestResult):
     """Leave a short source marker for a timed-out test without printing its data."""
 
-    passed = 0
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.passed = []
 
     def addSuccess(self, test):
         super().addSuccess(test)
-        self.passed += 1
+        self.passed.append(id(test))
 
     def startTest(self, test):
         super().startTest(test)
@@ -29,9 +32,20 @@ class TestResult(unittest.TextTestResult):
             print("\nproposal-case " + json.dumps([code.co_filename, code.co_firstlineno]), flush=True)
 
 
-def python_checks(files, mode):
+def cases(suite):
+    for entry in suite:
+        if isinstance(entry, unittest.TestSuite):
+            yield from cases(entry)
+        else:
+            yield entry
+
+
+def python_checks(files, mode, payload):
     root = Path.cwd()
     suite = unittest.TestSuite()
+    targets = payload["tests"]
+    changed = set(payload["files"])
+    targeted = set()
     count = 0
     for index, file in enumerate(files):
         source = file.read_bytes()
@@ -56,17 +70,47 @@ def python_checks(files, mode):
         module = importlib.util.module_from_spec(spec)
         sys.modules[name] = module
         spec.loader.exec_module(module)
-        suite.addTests(unittest.TestLoader().loadTestsFromModule(module))
+        path = file.relative_to(root).as_posix()
+        requested = targets.get(path, [])
+        selected = bool(requested) or path in changed
+        needed = set(requested)
+        found = False
+        for test in cases(unittest.TestLoader().loadTestsFromModule(module)):
+            cls = type(test).__name__
+            match = {"", cls, cls + "." + getattr(test, "_testMethodName", "")}
+            if requested and not match.intersection(requested):
+                continue
+            needed.difference_update(match)
+            if selected:
+                targeted.add(id(test))
+            found = True
+            suite.addTest(test)
+        if needed:
+            sys.exit("Selected unittest case was not found")
+        if selected and not found and (unit or requested):
+            sys.exit("No unittest cases found in changed tests")
     if count:
-        if not suite.countTestCases():
+        total = suite.countTestCases()
+        if not total:
             sys.exit("No unittest cases found in changed tests")
         result = unittest.TextTestRunner(resultclass=TestResult, failfast=True).run(suite)
         if not result.wasSuccessful():
             sys.exit(1)
-        if not (result.passed or result.expectedFailures):
-            sys.exit("All unittest cases were skipped")
-        return "python-unittest", len(result.skipped)
-    return "python-syntax", 0
+        counts = dict(passed_tests=len(result.passed),
+                      skipped_tests=total - len(result.passed) - len(result.expectedFailures))
+        skipped = set()
+        if targeted:
+            # A skipped setUpClass or setUpModule produces one synthetic skip
+            # instead of a skip event on each test in the affected group.
+            passed = targeted.intersection(result.passed)
+            expected = {id(test) for test, _ in result.expectedFailures}
+            skipped = targeted - passed - expected
+            counts.update(target_passed=len(passed), target_skipped=len(skipped))
+        if not (result.passed or result.expectedFailures) or (targeted and skipped == targeted):
+            print("\nproposal-counts " + json.dumps(counts), flush=True)
+            sys.exit("All targeted unittest cases were skipped" if targeted else "All unittest cases were skipped")
+        return "python-unittest", counts
+    return "python-syntax", {}
 
 
 def markdown_checks(files):
@@ -113,14 +157,14 @@ def include_paths():
     return [arg for directory in sorted(directories) for arg in ("-iquote", str(directory))]
 
 
-def c_check(file, includes, mode, sources, options):
+def c_check(file, includes, mode, sources, options, links):
     args = ["cc", "-std=c11", "-I.", "-Wall", "-Wextra", *options, *includes]
     source = file.read_text(encoding="utf8")
     standalone = re.search(r"\bint\s+main\s*\(\s*(?:void\s*)?\)", source)
     if mode == "c-test" or (mode == "auto-tests" and standalone):
         with tempfile.TemporaryDirectory() as directory:
             exe = directory + "/test"
-            subprocess.run([*args, str(file), *sources, "-o", exe, "-lm"], check=True)
+            subprocess.run([*args, str(file), *sources, "-o", exe, *links], check=True)
             subprocess.run([exe], check=True)
         return "c-test"
     subprocess.run([*args, "-fsyntax-only", str(file)], check=True)
@@ -150,30 +194,41 @@ def main():
         return
     paths = [Path.cwd() / name for name in payload["files"]]
     if mode == "python-unittest":
-        paths = sorted(Path.cwd().rglob("test*.py"))
+        if payload["tests"]:
+            paths = [Path.cwd() / p for p in payload["tests"]]
+        else:
+            paths = sorted(set(Path.cwd().rglob("test*.py")).union(
+                file for file in paths if file.name.endswith("_test.py")))
     if not paths:
         sys.exit("No matching files for this proposal check")
     if Path("/opt/check-packages").is_dir():
         sys.path.insert(0, "/opt/check-packages")
     completed = []
-    skipped = 0
+    counts = {}
     sources = [p for p in paths if p.suffix == ".c"]
-    if sources:
-        includes = include_paths()
+    if sources or payload["library"]:
+        includes = ["-I/work/" + name for name in payload["includes"]] + include_paths()
         helpers = [str(Path.cwd() / name) for name in payload.get("sources", ())]
+        links = ["-l" + name for name in payload["links"]] + ["-lm"]
         for file in sources:
-            completed.append(c_check(file, includes, mode, helpers, options))
+            completed.append(c_check(file, includes, mode, helpers, options, links))
     docs = [p for p in paths if p.suffix.lower() == ".md"]
     if docs:
         markdown_checks(docs)
         completed.append("markdown")
     scripts = [p for p in paths if p.suffix == ".py"]
     if scripts:
-        action, skipped = python_checks(scripts, mode)
+        with tempfile.TemporaryDirectory() as directory:
+            if payload["library"]:
+                library = directory + "/host.so"
+                subprocess.run(["cc", "-std=c11", "-I.", "-shared", "-fPIC", "-Wl,-z,defs",
+                                *options, *includes, *helpers, "-o", library, *links], check=True)
+                os.environ[payload["library"]] = library
+            action, counts = python_checks(scripts, mode, payload)
         completed.append(action)
     if not completed:
         sys.exit("No checks performed")
-    print("\nproposal-check " + json.dumps(dict(performed=sorted(set(completed)), skipped_tests=skipped)))
+    print("\nproposal-check " + json.dumps(dict(performed=sorted(set(completed)), **counts)))
 
 
 if __name__ == "__main__":

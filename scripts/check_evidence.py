@@ -38,7 +38,8 @@ def latest(item):
 def feedback(item, result):
     evidence = level(result)
     fields = dict(check_level=evidence)
-    if (evidence in ("syntax", "command", "partial", "unknown", "unchecked", "markdown")
+    if evidence == "partial" or (
+            evidence in ("syntax", "command", "unknown", "unchecked", "markdown")
             and test_paths(item.get("kind"), item.get("paths"))
             and (result or item.get("check_mode") != "none")):
         fields["runtime_unconfirmed"] = True
@@ -58,8 +59,13 @@ def summary(details):
     tests = [d for d in details if d["test_task"]]
     passed = sum(d["evidence"] == "runtime" for d in tests)
     events = [entry for d in details for entry in d["recheck_history"]]
+    results = [d.get("latest_test") or {} for d in details]
+    targets = [r for r in results if "target_passed" in r]
     return dict(
         levels=Counter(d["evidence"] for d in details),
+        native=Counter(d["evidence"] for d in details if (d.get("latest_test") or {}).get("native")),
+        targets=dict(samples=len(targets), passed=sum(r["target_passed"] for r in targets),
+                     skipped=sum(r.get("target_skipped", 0) for r in targets)),
         test_tasks=dict(count=len(tests), runtime_passed=passed,
                         rate=passed / len(tests) if tests else None,
                         levels=Counter(d["evidence"] for d in tests)),
