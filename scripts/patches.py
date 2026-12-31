@@ -10,7 +10,7 @@ import tempfile
 from pathlib import Path
 
 import check_evidence
-from common import digest, dump, folder_for, git, mkdir, project, read_json, write_json
+from common import canonical_model, digest, dump, folder_for, git, mkdir, project, read_json, write_json
 
 PRIVATE = {
     ".git",
@@ -288,7 +288,8 @@ def resumable(item):
         item.get("limit_draft") and item.get("execution") == "failed"
         and item.get("schema") == 2 and item.get("patch_digest")
         and not item.get("applied") and not item.get("outside")
-        and item.get("models") == [item.get("requested_model")]
+        and item.get("requested_model")
+        and canonical_model(item.get("models")) == item["requested_model"]
         and item.get("issues") == [f"Max turns ({item.get('max_turns')}) exceeded"]
     )
 
@@ -451,7 +452,7 @@ def applicable(item):
     return (
         not item.get("issues")
         and item.get("patch_digest")
-        and item.get("models") == [item["requested_model"]]
+        and canonical_model(item.get("models")) == item["requested_model"]
         and item.get("execution") == "success"
     )
 

@@ -20,6 +20,7 @@ from common import (
     STATE,
     TOKENS,
     ancestry,
+    canonical_model,
     digest,
     dump,
     folder_for,
@@ -439,8 +440,7 @@ def interval_summary(items):
 
 
 def observed_model(item):
-    models = item.get("models") or []
-    return models[0] if len(models) == 1 else "unverified"
+    return canonical_model(item.get("models")) or "unverified"
 
 
 def chain_model(steps):
@@ -554,7 +554,7 @@ def passed(item):
         item["review"] == "passed"
         and item["verification"] == "passed"
         and not item.get("issues")
-        and item.get("models") == [item["requested_model"]]
+        and canonical_model(item.get("models")) == item["requested_model"]
         and item.get("execution") == "success"
         and (item.get("schema", 1) < 2 or item.get("applied"))
     )
@@ -953,7 +953,7 @@ def stats(args):
         and (not getattr(args, "thread", None) or item.get("codex_thread") == args.thread)
         and (not args.model or item["requested_model"] == args.model)
     ]
-    items = [i for i in attempts if not args.model or i["models"] == [args.model]]
+    items = [i for i in attempts if not args.model or canonical_model(i["models"]) == args.model]
     counts = totals(items)
     calls = Counter()
     for item in items:
@@ -975,7 +975,7 @@ def stats(args):
         days=args.days,
         runs=len(items),
         attempts=len(attempts),
-        unverified=sum(i["models"] != [i["requested_model"]] for i in attempts),
+        unverified=sum(canonical_model(i["models"]) != i["requested_model"] for i in attempts),
         attempt_ms=sum(i["duration_ms"] for i in attempts),
         attempt_execution=Counter(i.get("execution", "unknown") for i in attempts),
         attempt_usage_missing=sum(

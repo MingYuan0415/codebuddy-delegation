@@ -24,6 +24,8 @@ Registration uses the outer worktree's absolute path in `~/.config/codebuddy-del
 
 The weekday schedule in [the workflow](../SKILL.md#choose-work) uses `Asia/Shanghai` regardless of the host time zone. `scripts/model_schedule.py` makes the choice after preparing each isolated snapshot. The current request keeps that model, even across a transition. An automatic retry uses the period at its own dispatch. The ledger records the source, period, selected time, requested model and actual model.
 
+CodeBuddy may report `deepseek-v4.1-flash-free` for a `deepseek-v4.1-flash` request. Verification and model statistics treat these two names as the same model. The ledger preserves the original observations and usage.
+
 An explicit `--model kimi-k3.2-flash` or `--model deepseek-v4.1-flash` overrides the clock. That choice follows the task through retries until explicitly changed. Retries of older tasks without selection metadata retain their model. The optional user setting `model_policy` defaults to `schedule` even when the legacy `model` field exists. Set `model_policy` to `fixed` to use that field as a fixed default. A failed call is reported without silently sending a second request.
 
 Use `status` to see the selected model and next switch. On a new machine install the entire skill including `references/baselines/`. Local comparison history is optional. Check the [source of the advice](evaluation.md#controlled-evaluation) separately from registration and login. `status --at` previews a timestamp without changing the clock, registration or future dispatches. It accepts Beijing local time or an explicit offset. `doctor` follows the same selection and accepts `--model`.

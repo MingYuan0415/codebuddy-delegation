@@ -12,10 +12,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import benchmark
 import delegate
 import model_schedule
-from common import DEEPSEEK, DEFAULTS, KIMI, dump, write_json
+from common import DEEPSEEK, DEFAULTS, KIMI, canonical_model, dump, write_json
 
 
 class Schedule(unittest.TestCase):
+    def test_only_known_deepseek_alias_can_mix_with_base(self):
+        free = "deepseek-v4.1-flash-free"
+        self.assertEqual(canonical_model([DEEPSEEK, free]), DEEPSEEK)
+        self.assertIsNone(canonical_model([KIMI, free]))
+        self.assertIsNone(canonical_model([DEEPSEEK, free + "-other"]))
+        self.assertIsNone(canonical_model([]))
+
     def test_week_minute_by_minute(self):
         monday = datetime(2026, 12, 21)
         count = 0

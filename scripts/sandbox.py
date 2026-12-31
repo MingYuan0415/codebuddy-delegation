@@ -13,7 +13,7 @@ import time
 import uuid
 from pathlib import Path
 
-from common import PROFILE, TOOLS, dump, mkdir, write_json
+from common import PROFILE, TOOLS, canonical_model, dump, mkdir, write_json
 from tokens import BudgetStop, checked_usage, measure, number, stages
 
 
@@ -392,7 +392,7 @@ def execute(settings, work, context, prompt, folder, issues, tools=TOOLS, budget
         issues.append("CLI permissions denied")
     if not data["success"] and not issues:
         issues.append("CLI failed")
-    if data["models"] != [settings["model"]]:
+    if canonical_model(data["models"]) != settings["model"]:
         issues.append("Unexpected or unverified model")
     if set(data["calls"]) - set(tools):
         issues.append("Unexpected tool")

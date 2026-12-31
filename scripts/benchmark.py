@@ -23,6 +23,7 @@ from common import (
     DEFAULTS,
     DEEPSEEK,
     KIMI,
+    canonical_model,
     config,
     ID,
     MODELS,
@@ -268,7 +269,11 @@ class Handoff:
         message = self.command(*args, "--compact", brief="Read TASK.md. " + note, raw=True)
         header, sep, patch = message.partition("\n")
         result = json.loads(header)
-        if not sep or not patch.endswith("-- end review\n") or result["model"] != self.model:
+        if (
+            not sep
+            or not patch.endswith("-- end review\n")
+            or canonical_model([result["model"]]) != self.model
+        ):
             raise ValueError("Missing review diff or incorrect model")
         self.latest = result["id"]
         self.review_bytes += len(message.encode())
@@ -638,7 +643,7 @@ def recheck(folder, manifest):
                 entry = next((r for r in items if r["id"] == rid), {})
                 if (
                     entry.get("candidate_digest") == patches.snapshot_digest(patches.tree(first))
-                    and entry.get("models") == [manifest["codebuddy"]]
+                    and canonical_model(entry.get("models")) == manifest["codebuddy"]
                     and not entry.get("issues")
                 ):
                     result["first_proposal"] = judge(first, case)
@@ -921,10 +926,14 @@ def main(args):
         probe = {}
         if preflight_path.exists() and time.time() - preflight_path.stat().st_mtime < 3600:
             probe = read_json(preflight_path)
-        if probe.get("login") != "verified" or probe.get("models") != [worker]:
+        if probe.get("login") != "verified" or canonical_model(probe.get("models")) != worker:
             probe = sandbox.doctor({**DEFAULTS, "model": worker}, True)
             write_json(preflight_path, probe)
-        if probe["issues"] or probe.get("login") != "verified" or probe.get("models") != [worker]:
+        if (
+            probe["issues"]
+            or probe.get("login") != "verified"
+            or canonical_model(probe.get("models")) != worker
+        ):
             raise ValueError("CodeBuddy preflight failed. See preflight.json")
         for key, arm in schedule():
             trial = folder / (key + arm)

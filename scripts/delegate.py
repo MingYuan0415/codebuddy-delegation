@@ -34,6 +34,7 @@ from common import (
     KIMI,
     MODELS,
     ancestry,
+    canonical_model,
     change_enabled,
     check_enabled,
     config,
@@ -83,7 +84,7 @@ def status(root, compact=False, at=None, kind=None, readonly=False):
         for i in history(readonly=readonly).values()
         if root
         and i.get("project") == str(root)
-        and i.get("models") == [model]
+        and canonical_model(i.get("models")) == model
         and i["execution"] == "success"
         and not i["issues"]
     ]

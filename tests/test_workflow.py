@@ -95,9 +95,12 @@ if brief.startswith("stream"):
     assert sys.argv[sys.argv.index("--output-format")+1] == "stream-json"
     def send(**data):
         print(json.dumps(data),flush=True)
+    requested = name
+    if brief == "stream-free":
+        name += "-free"
     counts=dict(input_tokens=100,output_tokens=20,cache_read_input_tokens=80,reasoning_tokens=12)
     stage=dict(source="model",model=name,messageId="one",id="model:one",usage=counts)
-    send(type="system",subtype="init",model=name)
+    send(type="system",subtype="init",model=requested)
     send(type="system",subtype="usage_update",_meta={"codebuddy.ai/turnUsage":{"stage":stage}})
     if brief == "stream":
         Path("ready").write_text("1")
@@ -116,7 +119,7 @@ if brief.startswith("stream"):
              errors=["Max turns (18) exceeded"])
         sys.exit()
     send(type="result",subtype="success",is_error=False,usage=counts,
-         _meta={"codebuddy.ai/turnUsage":{"stages":[stage]}},result="OK")
+         _meta={"codebuddy.ai/turnUsage":{"stages":[stage]}},modelUsage={requested:counts},result="OK")
     sys.exit()
 call = {"type":"function_call","name":"Edit","providerData":{"model":name,"usage":{"requests":1}},
         "arguments":json.dumps({"file_path":target})}
@@ -507,6 +510,22 @@ class Workspace(unittest.TestCase):
         header, body = self.cmd("run", "--compact", *args, brief=brief, raw=True).split("\n", 1)
         self.assertTrue(body.endswith("-- end review\n"))
         return json.loads(header), body
+
+    def test_free_alias_in_review_and_stats(self):
+        model = "deepseek-v4.1-flash"
+        args = ("run", "--task", "edit", "--scope", "src/x.txt", "--model")
+        run = self.cmd(*args, model, brief="stream-free")
+        self.assertEqual(run["models"], [model + "-free"])
+        self.cmd("apply", run["id"], "--reviewed")
+        self.assertEqual(self.src.read_text(), "first\n")
+        self.cmd("review", run["id"], "--review", "passed", "--verification", "passed")
+        stats = self.cmd("stats", "--model", model, "--group-by", "model", "--tasks")
+        self.assertEqual((stats["runs"], stats["unverified"]), (1, 0))
+        self.assertEqual(stats["groups"][0]["by"]["model"], model)
+        self.assertEqual(stats["tasks"]["final_pass"], 1)
+        self.assertEqual(stats["runs_detail"][0]["models"], [model + "-free"])
+        wrong = self.cmd(*args, "kimi-k3.2-flash", brief="stream-free", exit=1)
+        self.assertIn("Unexpected or unverified model", wrong["issues"])
 
     def test_schedule_across_lunch_with_real_sandbox(self):
         self.env["TZ"] = "America/Los_Angeles"

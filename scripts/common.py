@@ -23,6 +23,7 @@ PROFILE = HOME / ".local/state" / NAME / "cli-home"
 BENCH = STATE / "bench"
 KIMI = "kimi-k3.2-flash"
 DEEPSEEK = "deepseek-v4.1-flash"
+DEEPSEEK_FREE = "deepseek-v4.1-flash-free"
 MODELS = (KIMI, DEEPSEEK)
 BUDGETS = dict(budget_input=500000, budget_uncached=64000, budget_output=32000)
 BUDGET_POLICIES = ("stalled", "warn", "stop")
@@ -42,6 +43,15 @@ DEFAULTS = dict(
 TOOLS = ("Read", "Grep", "Glob", "Edit", "Write")
 TOKENS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
 ID = re.compile(r"[0-9a-f]{32}")
+
+
+def canonical_model(models):
+    """Resolve provider observations for comparison without rewriting the ledger."""
+    if not models:
+        return None
+    if all(name in (DEEPSEEK, DEEPSEEK_FREE) for name in models):
+        return DEEPSEEK
+    return models[0] if len(models) == 1 else None
 
 
 def dump(data):
